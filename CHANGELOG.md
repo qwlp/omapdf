@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.13
+
+- Fix EPUB monospace code-block layout in MuPDF where percentage widths on table cells
+  (such as Pragmatic Programmers' `table.processedcode` and Pygments' `highlighttable`)
+  were evaluated against `em` instead of table width, pushing code past the center of
+  the page and causing premature line wrapping.
+- Ensure `pre code` wraps cleanly inside EPUB pages even when book stylesheets set
+  `code { white-space: nowrap }`.
+
 ## 0.0.12
 
 - Load host and bundled UI fonts on demand by matching face rather than scanning

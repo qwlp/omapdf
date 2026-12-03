@@ -2501,3 +2501,86 @@ fn text_spans_handle_blank_pages_invalid_endpoints_cancel_and_changed_sources() 
     assert!(span.extract(&doc, &AtomicBool::new(false)).is_err());
     assert!(!doc.text_ready(1));
 }
+
+#[test]
+fn epub_code_listing_tables_do_not_collapse_into_narrow_right_column() {
+    use omapdf::document::EpubOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let html_path = dir.path().join("code-listing.html");
+    std::fs::write(
+        &html_path,
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<style>
+#sbo-rt-content div { margin: 0 1em; padding: 0; }
+#sbo-rt-content table.processedcode { margin: .7em 0; width: 100%; table-layout: fixed; }
+#sbo-rt-content .codeline, #sbo-rt-content .codeinfo {
+    font-family: monospace; line-height: 1.2; vertical-align: top; white-space: pre-wrap;
+}
+#sbo-rt-content .codeinfo { width: 1.5em; padding-right: .5em; text-align: right; }
+#sbo-rt-content .codeline { font-size: 90%; width: 100%; }
+code { white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="sbo-rt-content">
+<p>Here is a Python implementation of linear search:</p>
+<table class="processedcode">
+  <tr><td class="codeinfo"><span class="codeprefix">&nbsp;</span></td><td class="codeline"><strong>def</strong> <strong>linear_search</strong>(array, search_value):</td></tr>
+  <tr><td class="codeinfo"><span class="codeprefix">&nbsp;</span></td><td class="codeline">    <strong>for</strong> index, element <strong>in</strong> enumerate(array):</td></tr>
+</table>
+<table class="processedcode">
+  <tr><td class="codeinfo"><span class="codeprefix">1:</span></td><td class="codeline"><strong>break</strong></td></tr>
+</table>
+<pre><code>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon</code></pre>
+</div>
+</body>
+</html>"#,
+    )
+    .unwrap();
+    let doc = Document::open_with_options(&html_path, EpubOptions::default()).unwrap();
+    let words = &doc.pages[0].words;
+    let find = |needle: &str| {
+        words
+            .iter()
+            .find(|word| word.text == needle)
+            .unwrap_or_else(|| panic!("missing word {needle:?} in {:?}", words))
+    };
+    let def_word = find("def");
+    let value_word = find("search_value):");
+    // Code must start near the left margin (not pushed past 50% of the 420pt page).
+    assert!(
+        def_word.rect.x < 90.,
+        "expected code column on the left, got x={}",
+        def_word.rect.x
+    );
+    // The full signature line should fit on one line without premature wrapping.
+    assert!(
+        (def_word.rect.y - value_word.rect.y).abs() < 4.,
+        "expected def and search_value): on the same line, got y={} vs y={}",
+        def_word.rect.y,
+        value_word.rect.y
+    );
+    // Even a single-word code table must stay left-aligned rather than splitting 50/50.
+    let break_word = find("break");
+    assert!(
+        break_word.rect.x < 90.,
+        "expected single-word code block on the left, got x={}",
+        break_word.rect.x
+    );
+    // `pre code` must wrap inside the page despite `code { white-space: nowrap }`.
+    let alpha = find("alpha");
+    let upsilon = find("upsilon");
+    assert!(
+        upsilon.rect.y > alpha.rect.y + 8.,
+        "expected long pre>code line to wrap, got alpha y={} upsilon y={}",
+        alpha.rect.y,
+        upsilon.rect.y
+    );
+    assert!(
+        upsilon.rect.x + upsilon.rect.width <= 420.,
+        "expected wrapped pre>code to stay within page width, got right edge {}",
+        upsilon.rect.x + upsilon.rect.width
+    );
+}

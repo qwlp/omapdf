@@ -269,6 +269,20 @@ impl EpubOptions {
 static NATIVE_ACCESS: parking_lot::FairMutex<Option<f32>> = parking_lot::FairMutex::new(None);
 type NativeAccess<'a> = parking_lot::FairMutexGuard<'a, Option<f32>>;
 
+// MuPDF's HTML table layout evaluates percentage widths on table cells against `em`
+// instead of available table width, causing code-listing tables (e.g. PragProg's
+// `table.processedcode` with `td.codeline { width: 100% }` or Pygments' `highlighttable`)
+// to divide space equally across columns and push code halfway across the page.
+fn epub_user_css(line_height: f32) -> String {
+    format!(
+        "body {{ line-height: {line_height}; margin: 24pt; }} \
+         img, svg {{ max-width: 100%; }} \
+         pre, pre code {{ white-space: pre-wrap; }} \
+         table.processedcode, .processedcode, table.highlighttable {{ width: auto !important; }} \
+         td, th {{ width: auto !important; }}"
+    )
+}
+
 pub(crate) fn native_access(options: EpubOptions) -> Result<NativeAccess<'static>> {
     let mut guard = NATIVE_ACCESS.lock();
     options.validate()?;
@@ -276,7 +290,7 @@ pub(crate) fn native_access(options: EpubOptions) -> Result<NativeAccess<'static
         let mut context = mupdf::Context::get();
         context.set_text_aa_level(8);
         context.set_graphics_aa_level(8);
-        context.set_user_css(&format!("body {{ line-height: {}; margin: 24pt; }} img, svg {{ max-width: 100%; }} pre {{ white-space: pre-wrap; }}", options.line_height))?;
+        context.set_user_css(&epub_user_css(options.line_height))?;
         *guard = Some(options.line_height);
     }
     Ok(guard)

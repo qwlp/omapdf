@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.14
+
+- Add native two-finger touchpad pinch zoom on Wayland, anchored beneath the cursor.
+- Add two-finger touchscreen pinch zoom around the moving contact midpoint.
+- Keep pinch zoom responsive without easing, preserve the document anchor across
+  rapid input, and handle finger lifts, cancellation, extra contacts, and zoom limits.
+
 ## 0.0.13
 
 - Fix EPUB monospace code-block layout in MuPDF where percentage widths on table cells

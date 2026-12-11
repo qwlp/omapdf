@@ -458,3 +458,24 @@ release until 0.0.4 downloads are available.
   package build passed; the packaged executable matches the public release
   download and the desktop entry validates.
 - AUR update commit: `e25d436`.
+
+## 0.0.14 native pinch zoom
+
+Local x86-64 validation on 2026-12-11:
+
+- Formatting and Clippy passed; all 33 unit, 49 core integration, and 2 native
+  touchscreen tracker tests passed. Socket tests require access outside the sandbox.
+- `scripts/pinch_smoke.py` passed against the release reader. It proxies the real
+  Wayland connection and injects native touchpad pinch and touchscreen wire events
+  for only the isolated test client; no physical devices or desktop settings change.
+  Coverage includes rapid pre-paint updates, scale reversal, moving midpoint
+  anchoring, finger lifts, extra contacts, and cancellation without a final frame.
+- The existing cursor-anchor zoom and real Wayland wheel smoke checks passed.
+  The zoom check now uses a fixed-size test window so an ultrawide viewport cannot
+  make edge clamping invalidate its anchor assertions.
+- Release and portable builds succeeded. Runtime resolution and host Vulkan GPU
+  enumeration passed. The user-local portable executable was backed up and
+  atomically replaced; it matches `dist/omapdf` and reports Omapdf 0.0.14.
+
+These gesture checks inject protocol events; physical touchpad/touchscreen feel
+has not been assessed by a human. Native pinch support is specific to Wayland.

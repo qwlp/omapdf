@@ -33,7 +33,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -41,6 +41,9 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::{
+    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
@@ -75,9 +78,9 @@ use crate::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DOUBLE_CLICK_INTERVAL, DevicePixels, DisplayId,
     FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, LinuxCommon,
     LinuxKeyboardLayout, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformInput, PlatformKeyboardLayout, Point, SCROLL_LINES, ScrollDelta, ScrollWheelEvent,
-    Size, TouchPhase, WindowParams, point, px, size,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels,
+    PlatformDisplay, PlatformInput, PlatformKeyboardLayout, Point, SCROLL_LINES, ScrollDelta,
+    ScrollWheelEvent, Size, TouchPhase, WindowParams, point, px, size,
 };
 use crate::{
     SharedString,
@@ -104,6 +107,7 @@ pub struct Globals {
     pub qh: QueueHandle<WaylandClientStatePtr>,
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub compositor: wl_compositor::WlCompositor,
+    pub pointer_gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub primary_selection_manager:
@@ -137,6 +141,7 @@ impl Globals {
                     (),
                 )
                 .unwrap(),
+            pointer_gestures: globals.bind(&qh, 1..=1, ()).ok(),
             cursor_shape_manager: globals.bind(&qh, 1..=1, ()).ok(),
             data_device_manager: globals
                 .bind(
@@ -197,6 +202,14 @@ pub(crate) struct WaylandClientState {
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    pointer_pinch: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+    pinch_window: Option<WaylandWindowStatePtr>,
+    pinch_position: Point<Pixels>,
+    pinch_scale: f64,
+    touch_window: Option<WaylandWindowStatePtr>,
+    touches: std::collections::BTreeMap<i32, [f32; 2]>,
+    touch_pinch: super::pinch::TouchPinch,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -575,6 +588,14 @@ impl WaylandClient {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            pointer_pinch: None,
+            pinch_window: None,
+            pinch_position: Point::default(),
+            pinch_scale: 1.,
+            touch_window: None,
+            touches: Default::default(),
+            touch_pinch: Default::default(),
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -1214,7 +1235,34 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     wl_pointer.release();
                 }
 
+                if let Some(pinch) = state.pointer_pinch.take() {
+                    pinch.destroy();
+                }
+                state.pointer_pinch = state
+                    .globals
+                    .pointer_gestures
+                    .as_ref()
+                    .map(|gestures| gestures.get_pinch_gesture(&pointer, qh, ()));
                 state.wl_pointer = Some(pointer);
+            }
+            if capabilities.contains(wl_seat::Capability::Touch) && state.wl_touch.is_none() {
+                state.wl_touch = Some(seat.get_touch(qh, ()));
+            } else if !capabilities.contains(wl_seat::Capability::Touch) {
+                if let Some(touch) = state.wl_touch.take() {
+                    touch.release();
+                }
+                let window = state.touch_window.take();
+                state.touches.clear();
+                let pinch = state.touch_pinch.update(&Default::default());
+                drop(state);
+                if let (Some(window), Some(update)) = (window, pinch) {
+                    let position = point(px(update.position[0]), px(update.position[1]));
+                    window.handle_input(PlatformInput::Pinch(PinchEvent {
+                        position,
+                        scale: 1.,
+                        phase: TouchPhase::Ended,
+                    }));
+                }
             }
         }
     }
@@ -2203,6 +2251,132 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
                 selection_source.destroy();
             }
             _ => {}
+        }
+    }
+}
+
+// Pinch gestures are distinct from scrolling and never synthesize Ctrl-wheel input.
+delegate_noop!(WaylandClientStatePtr: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
+
+impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+    for WaylandClientStatePtr
+{
+    fn event(
+        this: &mut Self,
+        _: &zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let (scale, phase) = match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin {
+                surface, fingers, ..
+            } => {
+                if fingers != 2 {
+                    return;
+                }
+                state.pinch_window = state.windows.get(&surface.id()).cloned();
+                state.pinch_position = state.mouse_location.unwrap_or_default();
+                state.pinch_scale = 1.;
+                (1., TouchPhase::Started)
+            }
+            zwp_pointer_gesture_pinch_v1::Event::Update { scale, .. } => {
+                if !scale.is_finite() || scale <= 0. {
+                    return;
+                }
+                let delta = (scale / state.pinch_scale) as f32;
+                state.pinch_scale = scale;
+                (delta, TouchPhase::Moved)
+            }
+            zwp_pointer_gesture_pinch_v1::Event::End { .. } => (1., TouchPhase::Ended),
+            _ => return,
+        };
+        let window = state.pinch_window.clone();
+        let position = state.pinch_position;
+        if matches!(phase, TouchPhase::Ended) {
+            state.pinch_window = None;
+        }
+        drop(state);
+        if let Some(window) = window {
+            window.handle_input(PlatformInput::Pinch(PinchEvent {
+                position,
+                scale,
+                phase,
+            }));
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let frame = matches!(event, wl_touch::Event::Frame);
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let Some(window) = state.windows.get(&surface.id()).cloned() else {
+                    return;
+                };
+                if let Some(active) = &state.touch_window {
+                    if !active.ptr_eq(&window) {
+                        return;
+                    }
+                } else {
+                    state.touch_window = Some(window);
+                }
+                state.touches.insert(id, [x as f32, y as f32]);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                if let Some(position) = state.touches.get_mut(&id) {
+                    *position = [x as f32, y as f32];
+                }
+            }
+            wl_touch::Event::Up { id, .. } => {
+                state.touches.remove(&id);
+            }
+            wl_touch::Event::Cancel => {
+                state.touches.clear();
+            }
+            wl_touch::Event::Frame => {}
+            _ => return,
+        }
+        // Motion is double buffered: evaluate both contacts once per compositor frame.
+        // End immediately when a finger lifts/cancels, even if no frame follows.
+        if state.touches.len() == 2 && !frame {
+            return;
+        }
+        let window = state.touch_window.clone();
+        let contacts = state.touches.clone();
+        let input = state
+            .touch_pinch
+            .update(&contacts)
+            .map(|update| PinchEvent {
+                position: point(px(update.position[0]), px(update.position[1])),
+                scale: update.scale,
+                phase: match update.phase {
+                    super::pinch::Phase::Started => TouchPhase::Started,
+                    super::pinch::Phase::Moved => TouchPhase::Moved,
+                    super::pinch::Phase::Ended => TouchPhase::Ended,
+                },
+            });
+        if state.touches.is_empty() {
+            state.touch_window = None;
+        }
+        drop(state);
+        if let (Some(window), Some(input)) = (window, input) {
+            window.handle_input(PlatformInput::Pinch(input));
         }
     }
 }

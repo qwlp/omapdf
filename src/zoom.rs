@@ -6,7 +6,30 @@ pub struct Anchor {
     fraction: [f32; 2],
     viewport_point: [f32; 2],
 }
+/// Accumulate native pinch ratios independently of how often the window paints.
+#[derive(Clone, Copy, Debug)]
+pub struct PinchZoom {
+    zoom: f32,
+}
+impl PinchZoom {
+    pub fn new(zoom: f32) -> Self {
+        Self {
+            zoom: zoom.clamp(0.2, 5.),
+        }
+    }
+    pub fn update(&mut self, ratio: f32) -> f32 {
+        if ratio.is_finite() && ratio > 0. {
+            self.zoom = (self.zoom * ratio).clamp(0.2, 5.);
+        }
+        self.zoom
+    }
+}
 impl Anchor {
+    /// Move a touchscreen anchor with the midpoint of the two contacts.
+    pub fn move_to(&mut self, viewport_point: [f32; 2]) {
+        self.viewport_point = viewport_point;
+    }
+
     pub fn capture(
         layout: &PageLayout,
         viewport_point: [f32; 2],
@@ -57,6 +80,20 @@ impl Anchor {
 mod tests {
     use super::*;
     use crate::{document::Page, layout::LayoutMode};
+    #[test]
+    fn pinch_bursts_limits_and_direction_reversal() {
+        let mut pinch = PinchZoom::new(1.5);
+        assert_eq!(pinch.update(2.), 3.);
+        assert_eq!(pinch.update(0.5), 1.5);
+        assert_eq!(pinch.update(100.), 5.);
+        assert_eq!(pinch.update(0.5), 2.5);
+        assert_eq!(pinch.update(0.001), 0.2);
+        assert_eq!(pinch.update(2.), 0.4);
+        for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(pinch.update(invalid), 0.4);
+        }
+    }
+
     #[test]
     fn point_stays_under_cursor_in_every_layout_and_clamps_at_edges() {
         let pages = (0..5)

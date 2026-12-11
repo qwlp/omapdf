@@ -221,6 +221,7 @@ pub struct Reader {
     pending_offset: Option<[f32; 2]>,
     zoom_anchor: Option<omapdf::zoom::Anchor>,
     zoom_transition: Option<Transition>,
+    pinch_zoom: Option<omapdf::zoom::PinchZoom>,
     page_jump: Option<PageJump>,
     viewport_origin: [f32; 2],
     viewport_size: [f32; 2],
@@ -543,6 +544,7 @@ impl Reader {
             pending_offset: None,
             zoom_anchor: None,
             zoom_transition: None,
+            pinch_zoom: None,
             page_jump: None,
             viewport_origin: [0., 36.],
             viewport_size: [0., 0.],
@@ -913,6 +915,7 @@ impl Reader {
         self.close_preview();
         self.collapsed_headings.clear();
         self.page_jump = None;
+        self.pinch_zoom = None;
         self.zoom_transition = None;
         self.search_generation += 1;
         self.search_task = None;
@@ -1538,6 +1541,7 @@ impl Reader {
     }
 
     fn begin_zoom(&mut self) {
+        self.pinch_zoom = None;
         self.page_jump = None;
         if self.config.animations && self.display_width > 1. {
             self.zoom_transition
@@ -1558,6 +1562,7 @@ impl Reader {
         }
         self.close_visual_mark();
         self.begin_page_jump();
+        self.pinch_zoom = None;
         self.zoom_transition = None;
         self.motion.cancel();
         self.animation_time = None;
@@ -1621,6 +1626,43 @@ impl Reader {
         self.pending_offset = None;
         self.tracking_scroll = false;
         cx.notify();
+    }
+
+    fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        if matches!(event.phase, TouchPhase::Ended) {
+            if self.pinch_zoom.take().is_some() {
+                self.scroll_save_pending = true;
+                cx.notify();
+            }
+            return;
+        }
+        if self.document.is_none()
+            || self.pending_unlock.is_some()
+            || self.region_mode
+            || self.panel.is_some()
+            || self.context_menu.is_some()
+            || self.prompt.is_some()
+            || self.layout_menu
+        {
+            self.pinch_zoom = None;
+            return;
+        }
+        if matches!(event.phase, TouchPhase::Started) {
+            self.zoom_at_pointer(1., event.position, cx);
+            // Direct manipulation follows the fingers without easing or frame-dependent anchors.
+            self.zoom_transition = None;
+            self.pinch_zoom = Some(omapdf::zoom::PinchZoom::new(self.zoom));
+        } else if let Some(pinch) = &mut self.pinch_zoom {
+            self.zoom = pinch.update(event.scale);
+            if let Some(anchor) = &mut self.zoom_anchor {
+                anchor.move_to([
+                    f32::from(event.position.x) - self.viewport_origin[0],
+                    f32::from(event.position.y) - self.viewport_origin[1],
+                ]);
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     fn set_status(&mut self, message: String) {
@@ -2012,6 +2054,10 @@ impl Reader {
     }
 
     fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pinch_zoom.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         self.context_menu = None;
         let delta = event.delta.pixel_delta(px(20.));
         if event.modifiers.control {
@@ -2457,6 +2503,7 @@ impl Reader {
         }
         self.motion.cancel();
         self.tracking_scroll = false;
+        self.pinch_zoom = None;
         self.zoom_transition = None;
         self.search_generation += 1;
         self.search_task = None;
@@ -6748,7 +6795,7 @@ impl Render for Reader {
             {
                 self.scroll.set_offset(point(px(x), px(y)));
                 self.geometry = Some(layout.clone());
-                if !zoom_active {
+                if !zoom_active && self.pinch_zoom.is_none() {
                     self.zoom_anchor = None;
                     self.scroll_save_pending = true;
                 }
@@ -7527,6 +7574,18 @@ impl Render for Reader {
                 canvas(
                     |bounds, _, _| bounds,
                     move |_, bounds, window, _| {
+                        let pinch_reader = reader.clone();
+                        window.on_mouse_event(move |event: &PinchEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = pinch_reader.update(cx, |this, cx| {
+                                    let inside = bounds.contains(&event.position)
+                                        && event.position.y >= px(this.viewport_origin[1]);
+                                    if inside || this.pinch_zoom.is_some() {
+                                        this.pinch(event, cx);
+                                    }
+                                });
+                            }
+                        });
                         let reader = reader.clone();
                         // Capture on the fixed reader viewport, before GPUI's native
                         // overflow listener can apply an immediate wheel jump.

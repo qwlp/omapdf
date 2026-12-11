@@ -26,7 +26,14 @@ with tempfile.TemporaryDirectory(prefix='omapdf-context-') as temporary:
     try:
         wait_for(lambda:library.exists() and bool(state().get('documents')) and any(w.get('pid')==process.pid for w in json.loads(hypr('clients','-j'))))
         window=next(w for w in json.loads(hypr('clients','-j')) if w.get('pid')==process.pid)
-        address='address:'+window['address'];dispatch('hl.dsp.focus({window='+json.dumps(address)+'})');time.sleep(.6)
+        address='address:'+window['address']
+        # Use a viewport where zoomed pages overflow, so edge clamping cannot
+        # invalidate the cursor-anchor assertion on ultrawide desktops.
+        dispatch('hl.dsp.window.float({action="on",window='+json.dumps(address)+'})')
+        dispatch('hl.dsp.window.resize({x=1000,y=800,relative=false,window='+json.dumps(address)+'})')
+        time.sleep(.5)
+        window=next(w for w in json.loads(hypr('clients','-j')) if w.get('pid')==process.pid)
+        dispatch('hl.dsp.focus({window='+json.dumps(address)+'})');time.sleep(.6)
         x,y=window['at'];width,height=window['size']
         remote('goto 1;layout_single;fit_to_page_width;close');time.sleep(.6)
         initial=min(width-32,1200);center=(width-initial)/2

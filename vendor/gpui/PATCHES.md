@@ -45,3 +45,10 @@ The X11 refresh loop queries RandR using the screen root and retains a 60 Hz
 refresh fallback if mode discovery fails, so headless/older X servers cannot
 leave a mapped window without a repaint timer. OMAPDF_TRACE_X11 enables one-frame
 and refresh-timing diagnostics used by the offline paint regression checks.
+
+## Native Wayland pinch input
+
+Subscribe to optional `zwp_pointer_gestures_v1` pinch events and `wl_touch` seat
+capabilities. Dispatch `PinchEvent` independently of wheel and mouse events.
+Touchscreen contacts are coalesced at `wl_touch.frame`; lifts, extra contacts, and
+cancellation end the gesture. The contact tracker is tested in `tests/pinch.rs`.

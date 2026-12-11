@@ -479,3 +479,19 @@ Local x86-64 validation on 2026-12-11:
 
 These gesture checks inject protocol events; physical touchpad/touchscreen feel
 has not been assessed by a human. Native pinch support is specific to Wayland.
+
+## 0.0.14 published release and AUR
+
+- Application commit `02de578` is on main and tagged `v0.0.14`.
+- Tagged GitHub Actions run `48783220107` passed both architecture jobs, the
+  Ubuntu 22.04 runtime baseline, and release publication. Main's run
+  `48783220466` also passed.
+- Published x86-64 and ARM64 portable binaries match their release SHA-256
+  manifests. The x86-64 executable requires at most GLIBC_2.35, detects the host
+  GPU, and passes the native Wayland touchpad/touchscreen pinch smoke test.
+- The public x86-64 AppImage checksum, version, and native PDF inspection passed.
+- `omapdf-bin` 0.0.14-1 passes source checksum verification and a local x86-64
+  package build. Its executable matches the published binary, reports 0.0.14,
+  and its desktop entry validates. Both architecture hashes are verified; local
+  execution and package building were x86-64 only.
+- AUR recipe commit: `11b4820`.

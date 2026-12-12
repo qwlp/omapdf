@@ -27,6 +27,7 @@ struct ChannelState<T> {
     queue: VecDeque<T>,
     waker: Option<Waker>,
     closed: bool,
+    senders: usize,
 }
 
 /// Zero-polling multi-producer single-consumer channel supporting both
@@ -37,12 +38,28 @@ pub struct SignalSender<T> {
 
 impl<T> Clone for SignalSender<T> {
     fn clone(&self) -> Self {
+        self.shared.0.lock().senders += 1;
         Self {
             shared: self.shared.clone(),
         }
     }
 }
 
+impl<T> Drop for SignalSender<T> {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock.lock();
+        state.senders -= 1;
+        if state.senders == 0 {
+            let waker = state.waker.take();
+            drop(state);
+            condvar.notify_all();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
 impl<T> SignalSender<T> {
     pub fn send(&self, value: T) -> std::result::Result<(), T> {
         let (lock, condvar) = &*self.shared;
@@ -94,7 +111,7 @@ impl<T> SignalReceiver<T> {
             if let Some(item) = state.queue.pop_front() {
                 return Ok(item);
             }
-            if Arc::strong_count(&self.shared) == 1 {
+            if state.senders == 0 {
                 return Err(mpsc::RecvTimeoutError::Disconnected);
             }
             if condvar.wait_until(&mut state, deadline).timed_out() {
@@ -123,7 +140,7 @@ impl<T> Future for RecvFuture<'_, T> {
         if let Some(item) = state.queue.pop_front() {
             return Poll::Ready(Some(item));
         }
-        if Arc::strong_count(&self.receiver.shared) == 1 {
+        if state.senders == 0 {
             return Poll::Ready(None);
         }
         state.waker = Some(cx.waker().clone());
@@ -137,6 +154,7 @@ pub fn signal_channel<T>() -> (SignalSender<T>, SignalReceiver<T>) {
             queue: VecDeque::new(),
             waker: None,
             closed: false,
+            senders: 1,
         }),
         Condvar::new(),
     ));
@@ -272,5 +290,47 @@ impl Drop for Server {
             let _ = worker.join();
         }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn only_last_sender_wakes_parked_receiver_on_disconnect() {
+        let (tx, rx) = signal_channel::<usize>();
+        let last = tx.clone();
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        let mut recv = rx.recv_async();
+        assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
+        drop(tx);
+        assert!(!flag.0.load(Ordering::SeqCst));
+        drop(last);
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert_eq!(Pin::new(&mut recv).poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn buffered_items_are_delivered_before_disconnect() {
+        let (tx, rx) = signal_channel();
+        tx.send(42).unwrap();
+        drop(tx);
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Ok(42));
+        assert_eq!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

@@ -2,6 +2,24 @@
 use gpui::{AssetSource, SharedString};
 use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock, time::SystemTime};
 
+// Query host fontconfig even when running inside the portable runtime.
+pub(crate) fn host_font(pattern: &str) -> Option<(String, PathBuf)> {
+    let output = std::process::Command::new("fc-match")
+        .env_remove("FONTCONFIG_FILE")
+        .env_remove("FONTCONFIG_PATH")
+        .env_remove("FONTCONFIG_SYSROOT")
+        .args([pattern, "-f", "%{family}\n%{file}"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let (families, file) = stdout.split_once('\n')?;
+    let family = families.split(',').next()?.trim();
+    (!family.is_empty() && !file.is_empty()).then(|| (family.to_owned(), file.into()))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Appearance {
     pub background: u32,
@@ -14,6 +32,7 @@ pub struct Appearance {
     pub border: u32,
     pub font: String,
     font_file: Option<PathBuf>,
+    color_stamp: Option<(PathBuf, SystemTime)>,
     font_stamp: Option<SystemTime>,
 }
 impl Default for Appearance {
@@ -30,6 +49,7 @@ impl Default for Appearance {
             font: "JetBrainsMono NF".into(),
             font_file: None,
             font_stamp: None,
+            color_stamp: None,
         }
     }
 }
@@ -56,45 +76,27 @@ impl Appearance {
                 .unwrap_or_else(|| home.join(".config"))
                 .join("omarchy/current/theme/colors.toml"),
         ];
-        if let Some(text) = candidates
-            .iter()
-            .find_map(|path| std::fs::read_to_string(path).ok())
-        {
-            next.apply_colors(&text);
+        for path in candidates {
+            if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+                let stamp = (path, modified);
+                if self.color_stamp.as_ref() == Some(&stamp) {
+                    break;
+                }
+                if let Ok(text) = std::fs::read_to_string(&stamp.0) {
+                    next.apply_colors(&text);
+                    next.color_stamp = Some(stamp);
+                    break;
+                }
+            }
         }
         let stamp = dirs::config_dir()
             .unwrap_or_else(|| home.join(".config"))
             .join("fontconfig/fonts.conf");
         let stamp = std::fs::metadata(stamp).and_then(|m| m.modified()).ok();
         if force_font || stamp != self.font_stamp {
-            if let Ok(output) = std::process::Command::new("fc-match")
-                // Query the host's fontconfig so Omarchy's selected font also
-                // wins when the reader runs with its private portable runtime.
-                .env_remove("FONTCONFIG_FILE")
-                .env_remove("FONTCONFIG_PATH")
-                .env_remove("FONTCONFIG_SYSROOT")
-                .args(["monospace", "-f", "%{family}\n%{file}"])
-                .output()
-                && output.status.success()
-            {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut lines = stdout.lines();
-                let font = lines
-                    .next()
-                    .unwrap_or("")
-                    .split(',')
-                    .next()
-                    .unwrap_or("JetBrainsMono NF")
-                    .trim()
-                    .to_string();
-                if !font.is_empty() {
-                    next.font = font;
-                }
-                next.font_file = lines
-                    .next()
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from);
+            if let Some((family, file)) = host_font("monospace") {
+                next.font = family;
+                next.font_file = Some(file);
             }
             next.font_stamp = stamp;
         }

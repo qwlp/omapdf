@@ -129,8 +129,13 @@ with tempfile.TemporaryDirectory(prefix='omapdf-library-') as temporary:
         # Restore into an empty library through the running application's command path.
         library=state_dir/'restored.json'
         process=launch([str(source),'--execute-command','import '+str(exported)+';set_status_string restored'])
-        wait(lambda:len(state().get('documents',{}))==2 and bool(state().get('source_imports')))
-        restored=state();assert restored['documents'][source_id]['highlights'][0]['note']=='user-edited-note'
+        wait(lambda:len(state().get('documents',{}))==2 and bool(state().get('source_archives')))
+        restored=state()
+        assert 'source_imports' not in restored
+        for digest in restored['source_archives']:
+            data=(pathlib.Path(str(library)+'.imports')/digest).read_bytes()
+            assert hashlib.sha256(data).hexdigest()==digest and json.loads(data)['sqlite_sources']
+        assert restored['documents'][source_id]['highlights'][0]['note']=='user-edited-note'
         assert restored['global_marks']['G']['document']==destination_id
         assert len(restored['bookmarks'])==len(snapshot['omapdf']['library']['bookmarks'])
         remote('goto 2;search research;close;delete_highlight;add_bookmark deletion-complete')

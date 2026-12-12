@@ -253,8 +253,12 @@ pub struct Library {
     pub global_mark_metadata: BTreeMap<char, AnnotationMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_imports: Vec<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub deleted_annotations: BTreeMap<String, AnnotationMeta>,
+    #[serde(default, skip_serializing_if = "Deletions::is_empty")]
+    pub deleted_annotations: Deletions,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub source_archives: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    pub archive_directory: Option<PathBuf>,
 }
 
 fn normalize_annotations<T: Serialize>(
@@ -262,6 +266,9 @@ fn normalize_annotations<T: Serialize>(
     namespace: &str,
     meta: impl Fn(&mut T) -> &mut AnnotationMeta,
 ) {
+    if items.iter_mut().all(|item| !meta(item).uuid.is_empty()) {
+        return;
+    }
     let mut seen = items
         .iter_mut()
         .map(|item| meta(item).uuid.clone())
@@ -291,6 +298,11 @@ impl Library {
             Ok(bytes) => {
                 let mut library: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("Invalid library: {}", path.display()))?;
+                if let Err(error) = library.archive_sources(path) {
+                    // A read-only library remains readable with the original data inline.
+                    eprintln!("Cannot archive retained imports: {error:#}");
+                }
+                library.recent.truncate(256);
                 library.normalize_ids();
                 library.prune_deleted();
                 Ok(library)
@@ -321,21 +333,7 @@ impl Library {
             .chain(self.global_mark_metadata.values())
     }
     pub fn expand_deletions(&mut self) {
-        let mut expanded = self.deleted_annotations.clone();
-        for meta in self.deleted_annotations.values() {
-            let mut ids = meta.aliases.clone();
-            ids.insert(meta.uuid.clone());
-            for id in &ids {
-                if expanded.get(id).is_none_or(|old| meta.newer_than(old)) {
-                    let mut copy = meta.clone();
-                    copy.uuid = id.clone();
-                    copy.aliases = ids.clone();
-                    copy.aliases.remove(id);
-                    expanded.insert(id.clone(), copy);
-                }
-            }
-        }
-        self.deleted_annotations = expanded;
+        self.deleted_annotations.rebuild();
     }
 
     pub fn is_deleted(&self, meta: &AnnotationMeta) -> bool {
@@ -484,6 +482,16 @@ impl Library {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        if !self.source_imports.is_empty()
+            || self
+                .archive_directory
+                .as_ref()
+                .is_some_and(|directory| directory != &archive_path(path))
+        {
+            let mut archived = self.clone();
+            archived.archive_sources(path)?;
+            return archived.save(path);
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -493,7 +501,7 @@ impl Library {
         {
             use std::io::Write;
             let mut writer = std::io::BufWriter::with_capacity(64 * 1024, temporary.as_file());
-            serde_json::to_writer_pretty(&mut writer, self)?;
+            serde_json::to_writer(&mut writer, self)?;
             writer.flush()?;
         }
         temporary.as_file().sync_all()?;
@@ -502,6 +510,11 @@ impl Library {
     }
     /// Keep a recoverable snapshot before explicit library import changes.
     pub fn backup(&self, path: &Path) -> Result<PathBuf> {
+        if !self.source_archives.is_empty() {
+            let mut full = self.clone();
+            full.restore_sources()?;
+            return full.backup(path);
+        }
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -514,7 +527,7 @@ impl Library {
         {
             use std::io::Write;
             let mut writer = std::io::BufWriter::with_capacity(64 * 1024, backup.as_file());
-            serde_json::to_writer_pretty(&mut writer, self)?;
+            serde_json::to_writer(&mut writer, self)?;
             writer.flush()?;
         }
         backup.as_file().sync_all()?;
@@ -526,6 +539,7 @@ impl Library {
         self.documents.entry(id.into()).or_default().path = path.into();
         self.recent.retain(|item| item != id);
         self.recent.insert(0, id.into());
+        self.recent.truncate(256);
     }
 }
 
@@ -573,6 +587,9 @@ impl History {
     pub fn push(&mut self, location: Location) {
         if self.back.last() != Some(&location) {
             self.back.push(location);
+            if self.back.len() > 512 {
+                self.back.remove(0);
+            }
         }
         self.forward.clear();
     }
@@ -588,138 +605,395 @@ impl History {
     }
 }
 
-/// Apply only this reader's edits to the latest library written by other tabs.
-pub fn merge_library(baseline: &Library, edited: &Library, latest: Library) -> Library {
-    if baseline == edited {
+pub(crate) fn ids(meta: &AnnotationMeta) -> impl Iterator<Item = &str> {
+    std::iter::once(&meta.uuid)
+        .chain(&meta.aliases)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn merge_map<K: Clone + Ord, V: Clone + PartialEq>(
+    base: &BTreeMap<K, V>,
+    edit: &BTreeMap<K, V>,
+    latest: &mut BTreeMap<K, V>,
+) {
+    latest.retain(|k, _| !base.contains_key(k) || edit.contains_key(k));
+    for (k, v) in edit {
+        if base.get(k) != Some(v) {
+            latest.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+macro_rules! changed_fields {
+    ($base:ident, $edit:ident, $latest:ident, $($field:ident),+) => {
+        $(if $base.$field != $edit.$field {
+            $latest.$field = $edit.$field.clone();
+        })+
+    }
+}
+
+fn merge_meta(base: &AnnotationMeta, edit: &AnnotationMeta, latest: &mut AnnotationMeta) {
+    changed_fields!(
+        base,
+        edit,
+        latest,
+        uuid,
+        creation_time,
+        modification_time,
+        revision,
+        pdf_name,
+        group
+    );
+    latest
+        .aliases
+        .extend(edit.aliases.difference(&base.aliases).cloned());
+    latest.aliases.retain(|id| {
+        id != &latest.uuid && (!base.aliases.contains(id) || edit.aliases.contains(id))
+    });
+}
+
+fn merge_items<T: Clone + PartialEq>(
+    base: &[T],
+    edit: &[T],
+    latest: &mut Vec<T>,
+    meta: fn(&T) -> &AnnotationMeta,
+    apply: fn(&T, &T, &mut T),
+) {
+    if base == edit {
+        return;
+    }
+    let index = |items: &[T]| {
+        let mut map = std::collections::HashMap::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            for id in ids(meta(item)) {
+                map.entry(id.to_owned()).or_insert(i);
+            }
+        }
+        map
+    };
+    let before = index(base);
+    let after = index(edit);
+    let lookup = |map: &std::collections::HashMap<String, usize>, item: &T| {
+        ids(meta(item)).find_map(|id| map.get(id).copied())
+    };
+    latest.retain(|item| lookup(&before, item).is_none() || lookup(&after, item).is_some());
+    let mut current = index(latest);
+    for item in edit {
+        let old = lookup(&before, item).map(|i| &base[i]);
+        if old == Some(item) {
+            continue;
+        }
+        if let Some(i) = lookup(&current, item) {
+            if let Some(old) = old {
+                apply(old, item, &mut latest[i]);
+            }
+        } else if old.is_none() {
+            for id in ids(meta(item)) {
+                current.insert(id.to_owned(), latest.len());
+            }
+            latest.push(item.clone());
+        }
+    }
+}
+
+/// Apply only fields changed by this reader. A concurrent deletion wins over a stale edit.
+pub fn merge_library(base: &Library, edit: &Library, mut latest: Library) -> Library {
+    if base == edit {
         return latest;
     }
-    if baseline == &latest {
-        return edited.clone();
+    if base == &latest {
+        return edit.clone();
     }
-    let mut edited = edited.clone();
-    let mut identities: BTreeMap<String, AnnotationMeta> = BTreeMap::new();
-    for meta in latest.annotation_metadata() {
-        for id in std::iter::once(&meta.uuid).chain(&meta.aliases) {
-            identities
-                .entry(id.clone())
-                .and_modify(|old| old.absorb_identity(meta))
-                .or_insert_with(|| meta.clone());
-        }
-    }
-    for meta in edited.deleted_annotations.values_mut() {
-        if let Some(current) = identities.get(&meta.uuid) {
-            meta.absorb_identity(current);
-        }
-    }
-    edited.expand_deletions();
-
-    fn same_item(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-        let ids = |value: &serde_json::Value| {
-            value
-                .get("uuid")
-                .and_then(|value| value.as_str())
-                .into_iter()
-                .chain(
-                    value
-                        .get("aliases")
-                        .and_then(|value| value.as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|value| value.as_str()),
-                )
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let a_ids = ids(a);
-        let b_ids = ids(b);
-        if a_ids.is_empty() || b_ids.is_empty() {
-            a == b
-        } else {
-            a_ids.iter().any(|id| b_ids.contains(id))
-        }
-    }
-    fn merge(base: &serde_json::Value, edit: &serde_json::Value, latest: &mut serde_json::Value) {
-        if base == edit {
-            return;
-        }
-        if let (Some(edit), Some(latest)) = (edit.as_object(), latest.as_object_mut()) {
-            let empty = serde_json::Map::new();
-            let base = base.as_object().unwrap_or(&empty);
-            for key in base.keys() {
-                if !edit.contains_key(key) {
-                    latest.remove(key);
-                }
+    if !edit.deleted_annotations.is_empty() {
+        let mut identities = std::collections::HashMap::new();
+        for meta in latest.annotation_metadata() {
+            for id in ids(meta) {
+                identities.insert(id, meta);
             }
-            for (key, value) in edit {
-                if base.get(key) == Some(value) {
-                    continue;
-                }
-                if matches!(
-                    key.as_str(),
-                    "bookmarks"
-                        | "highlights"
-                        | "portals"
-                        | "source_imports"
-                        | "recent"
-                        | "aliases"
-                ) && let Some(edit) = value.as_array()
-                {
-                    let base = base
-                        .get(key)
-                        .and_then(|value| value.as_array())
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    let latest = latest.entry(key).or_insert_with(|| serde_json::json!([]));
-                    if let Some(latest) = latest.as_array_mut() {
-                        if key == "recent" {
-                            latest.retain(|value| !base.contains(value) || edit.contains(value));
-                            for item in edit.iter().rev() {
-                                latest.retain(|value| value != item);
-                                latest.insert(0, item.clone());
-                            }
-                            continue;
-                        }
-                        latest.retain(|value| {
-                            !base.iter().any(|old| same_item(value, old))
-                                || edit.iter().any(|item| same_item(value, item))
-                        });
-                        for item in edit {
-                            let old = base.iter().find(|old| same_item(old, item));
-                            if old == Some(item) {
-                                continue;
-                            }
-                            if let Some(index) =
-                                latest.iter().position(|current| same_item(current, item))
-                            {
-                                merge(
-                                    old.unwrap_or(&serde_json::Value::Null),
-                                    item,
-                                    &mut latest[index],
-                                );
-                            } else if old.is_none() {
-                                latest.push(item.clone());
-                            }
-                            // A deletion in another reader wins over an edit of the same annotation.
-                        }
-                        continue;
-                    }
-                }
-                merge(
-                    base.get(key).unwrap_or(&serde_json::Value::Null),
-                    value,
-                    latest.entry(key).or_insert(serde_json::Value::Null),
-                );
-            }
-        } else {
-            *latest = edit.clone();
         }
+        let mut deletions = edit.deleted_annotations.records.clone();
+        for meta in deletions.values_mut() {
+            if let Some(other) = identities.get(meta.uuid.as_str()) {
+                meta.absorb_identity(other);
+            }
+        }
+        for (id, meta) in deletions {
+            if latest
+                .deleted_annotations
+                .get(&id)
+                .is_none_or(|old| meta.newer_than(old) || old.revision == meta.revision)
+            {
+                latest.deleted_annotations.insert(id, meta);
+            }
+        }
+        latest.expand_deletions();
     }
-    let mut latest = serde_json::to_value(latest).expect("Serializable library");
-    merge(
-        &serde_json::to_value(baseline).expect("Serializable library"),
-        &serde_json::to_value(&edited).expect("Serializable library"),
-        &mut latest,
+    merge_map(
+        &base.global_marks,
+        &edit.global_marks,
+        &mut latest.global_marks,
     );
-    serde_json::from_value(latest).expect("Merged library")
+    merge_map(
+        &base.global_mark_metadata,
+        &edit.global_mark_metadata,
+        &mut latest.global_mark_metadata,
+    );
+    merge_items(
+        &base.bookmarks,
+        &edit.bookmarks,
+        &mut latest.bookmarks,
+        |i| &i.meta,
+        |b, e, l| {
+            changed_fields!(b, e, l, name, location);
+            merge_meta(&b.meta, &e.meta, &mut l.meta);
+        },
+    );
+    latest
+        .documents
+        .retain(|id, _| !base.documents.contains_key(id) || edit.documents.contains_key(id));
+    let empty = DocumentState::default();
+    for (id, e) in &edit.documents {
+        if base.documents.get(id) == Some(e) {
+            continue;
+        }
+        let b = base.documents.get(id).unwrap_or(&empty);
+        let l = latest.documents.entry(id.clone()).or_default();
+        changed_fields!(b, e, l, path, page, zoom, offset, fit);
+        merge_map(&b.marks, &e.marks, &mut l.marks);
+        merge_map(&b.mark_metadata, &e.mark_metadata, &mut l.mark_metadata);
+        merge_items(
+            &b.highlights,
+            &e.highlights,
+            &mut l.highlights,
+            |i| &i.meta,
+            |b, e, l| {
+                changed_fields!(b, e, l, page, text, kind, note, rects);
+                merge_meta(&b.meta, &e.meta, &mut l.meta);
+            },
+        );
+        merge_items(
+            &b.portals,
+            &e.portals,
+            &mut l.portals,
+            |i| &i.meta,
+            |b, e, l| {
+                changed_fields!(b, e, l, source_offset, source_page, destination);
+                merge_meta(&b.meta, &e.meta, &mut l.meta);
+            },
+        );
+    }
+    if base.recent != edit.recent {
+        let known = base
+            .recent
+            .iter()
+            .chain(&edit.recent)
+            .collect::<std::collections::HashSet<_>>();
+        latest.recent = edit
+            .recent
+            .iter()
+            .chain(latest.recent.iter().filter(|id| !known.contains(id)))
+            .take(256)
+            .cloned()
+            .collect();
+    }
+    for source in &edit.source_imports {
+        if !latest.source_imports.contains(source) {
+            latest.source_imports.push(source.clone());
+        }
+    }
+    if latest.archive_directory.is_none() {
+        latest.archive_directory = edit.archive_directory.clone();
+    }
+    latest
+        .source_archives
+        .extend(edit.source_archives.iter().cloned());
+    latest.prune_deleted();
+    latest
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct Deletions {
+    records: BTreeMap<String, AnnotationMeta>,
+    #[serde(skip)]
+    aliases: BTreeMap<String, String>,
+}
+impl Deletions {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    pub fn get(&self, id: &str) -> Option<&AnnotationMeta> {
+        self.records
+            .get(self.aliases.get(id).map_or(id, String::as_str))
+    }
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &AnnotationMeta)> {
+        self.records.iter()
+    }
+    pub fn insert(&mut self, id: String, meta: AnnotationMeta) {
+        self.records.insert(id, meta);
+    }
+    fn rebuild(&mut self) {
+        let mut canonical: BTreeMap<String, AnnotationMeta> = BTreeMap::new();
+        self.aliases.clear();
+        for (id, mut meta) in std::mem::take(&mut self.records) {
+            let key = self
+                .aliases
+                .get(&id)
+                .or_else(|| {
+                    meta.aliases
+                        .iter()
+                        .find_map(|alias| self.aliases.get(alias))
+                })
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            if let Some(previous) = canonical.remove(&key) {
+                if previous.newer_than(&meta) {
+                    let mut newer = previous;
+                    newer.absorb_identity(&meta);
+                    meta = newer;
+                } else {
+                    meta.absorb_identity(&previous);
+                }
+            }
+            if meta.uuid != key {
+                meta.aliases.insert(meta.uuid);
+                meta.uuid = key.clone();
+                meta.aliases.remove(&key);
+            }
+            for alias in ids(&meta) {
+                self.aliases.insert(alias.into(), key.clone());
+            }
+            canonical.insert(key, meta);
+        }
+        self.records = canonical;
+    }
+}
+
+fn archive_path(path: &Path) -> PathBuf {
+    let mut directory = path.as_os_str().to_owned();
+    directory.push(".imports");
+    directory.into()
+}
+impl Library {
+    /// Publish immutable, content-addressed originals before writing any references.
+    pub fn archive_sources(&mut self, path: &Path) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        if self.source_imports.is_empty() && self.source_archives.is_empty() {
+            self.archive_directory = None;
+            return Ok(());
+        }
+        let directory = archive_path(path);
+        if self
+            .archive_directory
+            .as_ref()
+            .is_some_and(|old| old != &directory)
+        {
+            self.restore_sources()?;
+        }
+        if !self.source_imports.is_empty() {
+            std::fs::create_dir_all(&directory)?;
+            let mut published = Vec::new();
+            for source in &self.source_imports {
+                let bytes = serde_json::to_vec(source)?;
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let file = directory.join(&digest);
+                if !file.exists() || std::fs::read(&file)? != bytes {
+                    let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+                    temp.write_all(&bytes)?;
+                    temp.as_file().sync_all()?;
+                    temp.persist(file)?;
+                }
+                published.push(digest);
+            }
+            std::fs::File::open(&directory)?.sync_all()?;
+            self.source_archives.extend(published);
+            self.source_imports.clear();
+        }
+        self.archive_directory = Some(directory);
+        Ok(())
+    }
+    pub fn retained_sources(&self) -> impl Iterator<Item = Result<serde_json::Value>> + '_ {
+        use sha2::{Digest, Sha256};
+        self.source_imports
+            .iter()
+            .cloned()
+            .map(Ok)
+            .chain(self.source_archives.iter().map(|digest| {
+                anyhow::ensure!(
+                    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Invalid source archive ID"
+                );
+                let path = self
+                    .archive_directory
+                    .as_ref()
+                    .context("Missing source archive directory")?
+                    .join(digest);
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("Cannot read {}", path.display()))?;
+                anyhow::ensure!(
+                    format!("{:x}", Sha256::digest(&bytes)) == *digest,
+                    "Damaged source archive"
+                );
+                Ok(serde_json::from_slice(&bytes)?)
+            }))
+    }
+    pub fn restore_sources(&mut self) -> Result<()> {
+        if !self.source_archives.is_empty() {
+            self.source_imports = self.retained_sources().collect::<Result<_>>()?;
+            self.source_archives.clear();
+            self.archive_directory = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_imports_move_to_verified_sidecars_and_backups_are_portable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let source = serde_json::json!({"documents":[],"sqlite_sources":[{"original":"retained"}]});
+        std::fs::write(
+            &path,
+            serde_json::json!({"source_imports":[source,source]}).to_string(),
+        )
+        .unwrap();
+        let library = Library::load(&path).unwrap();
+        assert!(library.source_imports.is_empty());
+        assert_eq!(library.source_archives.len(), 1);
+        library.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("sqlite_sources")
+        );
+        let backup = library.backup(&path).unwrap();
+        let portable: Library = serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
+        assert_eq!(portable.source_imports, vec![source]);
+        assert!(portable.source_archives.is_empty());
+        let digest = library.source_archives.first().unwrap();
+        std::fs::write(
+            library.archive_directory.as_ref().unwrap().join(digest),
+            b"{}",
+        )
+        .unwrap();
+        assert!(library.retained_sources().next().unwrap().is_err());
+    }
+    #[test]
+    fn aliases_share_a_single_deletion_record() {
+        let mut library = Library::default();
+        let mut meta = AnnotationMeta::new();
+        meta.aliases.extend((0..100).map(|i| format!("alias-{i}")));
+        library.deleted_annotations.insert(meta.uuid.clone(), meta);
+        library.expand_deletions();
+        assert_eq!(library.deleted_annotations.iter().count(), 1);
+        assert!(library.deleted_annotations.contains_key("alias-99"));
+    }
 }

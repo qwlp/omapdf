@@ -2527,6 +2527,11 @@ code { white-space: nowrap; }
 <div id="sbo-rt-content">
 <p>Here is a Python implementation of linear search:</p>
 <table class="processedcode">
+<tr><td class="codeinfo">&nbsp;</td><td class="codeline">        <strong>if</strong> items:</td></tr>
+<tr><td class="codeinfo">&nbsp;</td><td class="codeline">            <strong>return</strong> self.data.pop()</td></tr>
+<tr><td class="codeinfo">&nbsp;</td><td class="codeline">        <strong>else</strong>:</td></tr>
+</table>
+<table class="processedcode">
   <tr><td class="codeinfo"><span class="codeprefix">&nbsp;</span></td><td class="codeline"><strong>def</strong> <strong>linear_search</strong>(array, search_value):</td></tr>
   <tr><td class="codeinfo"><span class="codeprefix">&nbsp;</span></td><td class="codeline">    <strong>for</strong> index, element <strong>in</strong> enumerate(array):</td></tr>
 </table>
@@ -2539,6 +2544,28 @@ code { white-space: nowrap; }
 </html>"#,
     )
     .unwrap();
+    let narrow = Document::open_with_options(
+        &html_path,
+        EpubOptions {
+            width: 340.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let position = |text: &str| {
+        narrow.pages[0]
+            .words
+            .iter()
+            .find(|w| w.text == text)
+            .unwrap()
+            .rect
+    };
+    let condition = position("if");
+    let keyword = position("return");
+    let expression = position("self.data.pop()");
+    assert!(keyword.x > condition.x + 12.);
+    assert!((expression.y - keyword.y).abs() < 4.);
+    assert!((10.0..16.0).contains(&(keyword.y - condition.y)));
     let doc = Document::open_with_options(&html_path, EpubOptions::default()).unwrap();
     let words = &doc.pages[0].words;
     let find = |needle: &str| {

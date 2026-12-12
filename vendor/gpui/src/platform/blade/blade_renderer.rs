@@ -995,6 +995,7 @@ impl BladeRenderer {
         self.atlas.after_frame(&sync_point);
 
         self.wait_for_gpu();
+        self.atlas.release_retired();
         self.last_sync_point = Some(sync_point);
     }
 }

@@ -28,10 +28,10 @@ chmod +x omapdf-linux-x86_64
 ./omapdf-linux-x86_64 paper.pdf
 ```
 
-Release AppImages use names such as `Omapdf-0.0.15-x86_64.AppImage`.
+Release AppImages use names such as `Omapdf-0.0.16-x86_64.AppImage`.
 Mark the file executable and launch it; if FUSE is unavailable, run it with
 `--appimage-extract-and-run`. SHA-256 checksum files accompany every download.
-The current version is **0.0.15**.
+The current version is **0.0.16**.
 
 Both forms run on Linux Wayland or X11 desktops and prefer your host GPU drivers.
 The standalone executable requires a working host Vulkan driver. The AppImage
@@ -98,6 +98,11 @@ or Calibre commands to install.
 ### EPUB books
 
 - Native pagination with chapter structure, images, code and basic publisher styling.
+- Sans-serif body text by default. Enable **Serif book text** in EPUB typography
+  or set `epub_serif 1` to switch to serif.
+- EPUB code uses the Omarchy monospace font selected at startup. Restart Omapdf
+  after changing that font to refresh code layout.
+- Narrow pages use smaller side margins and more compact code listings.
 - Adjustable text size, line spacing, page width and page height.
 - Background reflow with text anchors that relocate reading positions, bookmarks,
   marks and matching highlights.
@@ -235,6 +240,7 @@ Omapdf uses the XDG directories:
 | --- | --- |
 | Configuration | `~/.config/omapdf/` |
 | Reading history and annotations | `~/.local/share/omapdf/library.json` |
+| Retained import originals | `~/.local/share/omapdf/library.json.imports/` |
 | Tab session | `~/.local/share/omapdf/library.json.tabs.json` |
 | Portable runtime | `~/.cache/omapdf/runtime/` |
 
@@ -263,7 +269,12 @@ execute_command <C-p>
 See [default preferences](assets/prefs.config) for supported names and values.
 Booleans use `0` or `1`; colors use three RGB values between `0` and `1`.
 Library saves are atomic. Importing a library backs up the current library before
-merging; source databases are opened read-only.
+merging. Source databases are opened read-only.
+
+Omapdf keeps up to 256 recent documents and 512 navigation steps. Older
+documents keep their annotations and reading positions. When copying an active
+library manually, copy its adjacent `.imports` directory too. The `:export`
+command and pre-import backups include the retained originals in a single JSON file.
 
 Useful commands:
 
@@ -334,10 +345,14 @@ settings and libraries. They require Hyprland; screenshot/input checks also use
 local desktop tools. For example:
 
 ```sh
+python3 scripts/memory_smoke.py --binary target/release/omapdf
 python3 scripts/settings_smoke.py paper.pdf --binary target/release/omapdf
 python3 scripts/reload_smoke.py --binary dist/omapdf --no-tools
 python3 scripts/epub_smoke.py examples/reading-lab.epub --binary dist/omapdf --no-tools
 ```
+
+The memory check visits 121 pages and samples resident memory. It also reports
+GPU memory when `nvidia-smi` provides per-process accounting.
 
 Command descriptions live in `assets/command_docs.json`. Run
 `python3 scripts/command_inventory.py` after changing the dispatcher or descriptions.

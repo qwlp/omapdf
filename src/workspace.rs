@@ -73,28 +73,41 @@ pub struct Workspace {
     active: usize,
     library: PathBuf,
     config_path: PathBuf,
-    initial_config: Option<Config>,
-    initial_library: Option<Library>,
+    initial_config: Config,
+    shared: crate::persistence::LibraryHandle,
     rasterizer: Arc<Rasterizer>,
     opens: SignalSender<Request>,
     session_path: Option<PathBuf>,
     saved_session: Option<Session>,
-    session_save_queue: Arc<parking_lot::Mutex<Option<(PathBuf, Session)>>>,
+    session_save_queue: crate::persistence::Pending<(PathBuf, Session)>,
     tab_scroll: ScrollHandle,
     horizontal_tabs: bool,
 }
 
-pub fn open_window(
-    library: PathBuf,
-    config: PathBuf,
-    rasterizer: Arc<Rasterizer>,
-    requests: Vec<Request>,
-    cx: &mut App,
-) -> WindowHandle<Workspace> {
-    let loaded = Config::load(&config).unwrap_or_default();
-    open_workspace(
-        library, config, loaded, None, rasterizer, requests, None, false, cx,
-    )
+pub struct PreparedWorkspace {
+    library: Library,
+    session_path: PathBuf,
+    restored: Session,
+    had_session_file: bool,
+}
+impl PreparedWorkspace {
+    pub fn load(path: &std::path::Path, restore: bool) -> Self {
+        let mut session_path = path.as_os_str().to_owned();
+        session_path.push(".tabs.json");
+        let session_path = PathBuf::from(session_path);
+        let had_session_file = session_path.exists();
+        let restored = if restore {
+            Session::restore(&session_path)
+        } else {
+            Session::default()
+        };
+        Self {
+            library: Library::load(path).unwrap_or_default(),
+            session_path,
+            restored,
+            had_session_file,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,21 +115,27 @@ pub fn open_window_prepared(
     library: PathBuf,
     config_path: PathBuf,
     config: Config,
-    initial_library: Option<Library>,
+    initial: PreparedWorkspace,
     rasterizer: Arc<Rasterizer>,
     requests: Vec<Request>,
     prepared: Option<PreparedOpen>,
     cx: &mut App,
 ) -> WindowHandle<Workspace> {
+    let shared = crate::persistence::SharedLibrary::new(initial.library);
+    let session = (
+        initial.session_path,
+        initial.restored,
+        initial.had_session_file,
+    );
     open_workspace(
         library,
         config_path,
         config,
-        initial_library,
+        shared,
         rasterizer,
         requests,
         prepared,
-        true,
+        Some(session),
         cx,
     )
 }
@@ -126,11 +145,11 @@ fn open_workspace(
     library: PathBuf,
     config_path: PathBuf,
     config: Config,
-    initial_library: Option<Library>,
+    shared: crate::persistence::LibraryHandle,
     rasterizer: Arc<Rasterizer>,
     requests: Vec<Request>,
     mut prepared: Option<PreparedOpen>,
-    primary: bool,
+    session: Option<(PathBuf, Session, bool)>,
     cx: &mut App,
 ) -> WindowHandle<Workspace> {
     cx.open_window(
@@ -150,31 +169,22 @@ fn open_workspace(
         |window, cx| {
             cx.new(|cx| {
                 let (opens, pending) = signal_channel();
-                let session_path = primary.then(|| {
-                    let mut path = library.as_os_str().to_os_string();
-                    path.push(".tabs.json");
-                    PathBuf::from(path)
-                });
-                let had_session_file = session_path.as_ref().is_some_and(|p| p.exists());
-                let restored = session_path
-                    .as_ref()
-                    .filter(|_| requests.iter().all(|request| request.file.is_none()))
-                    .map(|path| Session::restore(path))
-                    .unwrap_or_default();
+                let (session_path, restored, had_session_file) =
+                    session.map(|(p, s, h)| (Some(p), s, h)).unwrap_or_default();
                 let restored_snapshot =
                     (!restored.paths.is_empty() || !had_session_file).then(|| restored.clone());
                 let mut workspace = Workspace {
                     tabs: vec![],
                     active: 0,
-                    library,
+                    library: library.clone(),
                     config_path,
-                    initial_config: Some(config),
-                    initial_library,
+                    initial_config: config,
+                    shared,
                     rasterizer,
                     opens,
                     session_path,
                     saved_session: restored_snapshot,
-                    session_save_queue: Arc::new(parking_lot::Mutex::new(None)),
+                    session_save_queue: Default::default(),
                     tab_scroll: ScrollHandle::new(),
                     horizontal_tabs: false,
                 };
@@ -201,7 +211,7 @@ fn open_workspace(
                 if workspace.tabs.is_empty() {
                     workspace.add(Request::default(), window, cx);
                 }
-                workspace.save_session(cx, false);
+                workspace.save_session(cx);
                 let handle = window.window_handle();
                 cx.spawn(async move |this, cx| {
                     while let Some(request) = pending.recv_async().await {
@@ -243,13 +253,11 @@ impl Workspace {
     ) {
         let (sender, requests) = signal_channel();
         let config = self
-            .initial_config
-            .take()
-            .unwrap_or_else(|| Config::load(&self.config_path).unwrap_or_default());
-        let library = self
-            .initial_library
-            .take()
-            .unwrap_or_else(|| Library::load(&self.library).unwrap_or_default());
+            .tabs
+            .get(self.active)
+            .map_or(&self.initial_config, |(reader, _)| &reader.read(cx).config)
+            .clone();
+        let library = self.shared.clone();
         let rasterizer = self.rasterizer.clone();
         let reader = cx.new(|cx| {
             Reader::new(
@@ -269,11 +277,12 @@ impl Workspace {
             )
         });
         reader.update(cx, |reader, _| reader.opens = Some(self.opens.clone()));
-        cx.observe(&reader, |this, _, cx| {
-            this.save_session(cx, false);
+        cx.subscribe(&reader, |this, _, _: &crate::reader::TabChanged, cx| {
+            this.save_session(cx);
             cx.notify();
         })
         .detach();
+        self.hide_active(cx);
         self.tabs.push((reader, sender));
         self.active = self.tabs.len() - 1;
         self.tab_scroll.scroll_to_item(self.active);
@@ -284,19 +293,27 @@ impl Workspace {
         if request.file.is_none() {
             let _ = self.tabs[self.active].1.send(request);
         } else {
-            let new_windows = Config::load(&self.config_path)
-                .is_ok_and(|c| c.value("open_in_new_windows") == "1");
+            let new_windows = self.tabs[self.active]
+                .0
+                .read(cx)
+                .config
+                .value("open_in_new_windows")
+                == "1";
             let empty = self.tabs.len() == 1 && self.tabs[0].0.read(cx).is_empty();
             if empty {
                 self.tabs[0]
                     .0
                     .update(cx, |reader, cx| reader.receive_request(request, cx));
             } else if new_windows {
-                open_window(
+                open_workspace(
                     self.library.clone(),
                     self.config_path.clone(),
+                    self.tabs[self.active].0.read(cx).config.clone(),
+                    self.shared.clone(),
                     self.rasterizer.clone(),
                     vec![request],
+                    None,
+                    None,
                     cx,
                 );
                 return;
@@ -304,15 +321,32 @@ impl Workspace {
                 self.add(request, window, cx);
             }
         }
-        self.save_session(cx, false);
+        self.save_session(cx);
         window.activate_window();
         cx.notify();
     }
 
-    fn save_session(&mut self, cx: &App, sync: bool) {
+    fn save_session(&mut self, cx: &App) {
         let Some(path) = &self.session_path else {
             return;
         };
+        if let Some(saved) = &self.saved_session {
+            let mut active = 0;
+            let mut count = 0;
+            let same = self.tabs.iter().enumerate().all(|(i, (reader, _))| {
+                let Some(path) = reader.read(cx).tab_path() else {
+                    return true;
+                };
+                if i <= self.active {
+                    active = count;
+                }
+                count += 1;
+                saved.paths.get(count - 1) == Some(path)
+            });
+            if same && count == saved.paths.len() && active == saved.active {
+                return;
+            }
+        }
         let session = Session::from_tabs(
             self.tabs
                 .iter()
@@ -323,42 +357,26 @@ impl Workspace {
             return;
         }
         self.saved_session = Some(session.clone());
-        if sync {
-            *self.session_save_queue.lock() = None;
-            if let Err(error) = session.save(path) {
-                eprintln!("Could not save tabs to {}: {error}", path.display());
-            }
-            return;
-        }
-        // Coalesce rapid session updates onto the background executor so fsync
-        // never stalls window creation or tab switching.
-        let mut slot = self.session_save_queue.lock();
-        let spawn = slot.is_none();
-        *slot = Some((path.clone(), session));
-        drop(slot);
-        if spawn {
-            let queue = self.session_save_queue.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    loop {
-                        let next = queue.lock().take();
-                        let Some((path, session)) = next else {
-                            break;
-                        };
-                        if let Err(error) = session.save(&path) {
-                            eprintln!("Could not save tabs to {}: {error}", path.display());
-                        }
-                    }
-                })
-                .detach();
+        self.session_save_queue
+            .submit((path.clone(), session), |(path, session)| {
+                if let Err(error) = session.save(&path) {
+                    eprintln!("Could not save tabs to {}: {error}", path.display());
+                }
+            });
+    }
+    fn hide_active(&self, cx: &mut App) {
+        if let Some((reader, _)) = self.tabs.get(self.active) {
+            reader.update(cx, |reader, _| reader.hide_tab());
         }
     }
-
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active != index {
+            self.hide_active(cx);
+        }
         self.active = index;
         self.tabs[index].0.read(cx).focus_tab(window);
         self.tab_scroll.scroll_to_item(index);
-        self.save_session(cx, false);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -373,7 +391,7 @@ impl Workspace {
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(index);
         if self.tabs.is_empty() {
-            self.save_session(cx, true);
+            self.save_session(cx);
             window.remove_window();
         } else {
             let active = self.active.saturating_sub(usize::from(index < self.active));

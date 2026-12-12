@@ -822,6 +822,7 @@ pub struct Window {
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
+    painted_images: FxHashMap<RenderImageParams, Weak<RenderImage>>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
@@ -1210,6 +1211,7 @@ impl Window {
             removed: false,
             platform_window,
             display_id,
+            painted_images: FxHashMap::default(),
             sprite_atlas,
             text_system,
             rem_size: px(16.),
@@ -1912,6 +1914,15 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // Keep cached and transition images warm without owning their pixel buffers.
+        self.painted_images.retain(|key, image| {
+            if image.strong_count() == 0 {
+                self.sprite_atlas.remove(&key.clone().into());
+                false
+            } else {
+                true
+            }
+        });
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -3142,6 +3153,9 @@ impl Window {
             image_id: data.id,
             frame_index,
         };
+        self.painted_images
+            .entry(params.clone())
+            .or_insert_with(|| Arc::downgrade(&data));
 
         let tile = self
             .sprite_atlas

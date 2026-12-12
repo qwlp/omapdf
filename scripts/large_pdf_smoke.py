@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory(prefix='omapdf-context-') as temporary:
     try:
         wait_for(lambda:library.exists() and bool(state().get('documents')))
         metadata_time=time.monotonic()-started
+        wait_for(lambda:any(w.get("pid")==process.pid for w in json.loads(hypr("clients","-j"))))
         window=next(w for w in json.loads(hypr('clients','-j')) if w.get('pid')==process.pid)
         address='address:'+window['address'];dispatch('hl.dsp.focus({window='+json.dumps(address)+'})')
         deadline=started+6

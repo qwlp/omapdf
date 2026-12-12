@@ -65,6 +65,13 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Toggle,
     },
     Setting {
+        key: "epub_serif",
+        title: "Serif book text",
+        description: "Use a serif typeface for EPUB body text",
+        section: "EPUB typography",
+        kind: Kind::Toggle,
+    },
+    Setting {
         key: "epub_font_size",
         title: "Book text size",
         description: "Reflow EPUB text with a larger or smaller type size",

@@ -25,13 +25,21 @@ struct BladeAtlasState {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     initializations: Vec<AtlasTextureId>,
     uploads: Vec<PendingUpload>,
+    retired: Vec<BladeAtlasTexture>,
 }
 
 #[cfg(gles)]
 unsafe impl Send for BladeAtlasState {}
 
 impl BladeAtlasState {
+    fn release_retired(&mut self) {
+        for mut texture in self.retired.drain(..) {
+            texture.destroy(&self.gpu);
+        }
+    }
+
     fn destroy(&mut self) {
+        self.release_retired();
         self.storage.destroy(&self.gpu);
         self.upload_belt.destroy(&self.gpu);
     }
@@ -54,11 +62,16 @@ impl BladeAtlas {
             tiles_by_key: Default::default(),
             initializations: Vec::new(),
             uploads: Vec::new(),
+            retired: Vec::new(),
         }))
     }
 
     pub(crate) fn destroy(&self) {
         self.0.lock().destroy();
+    }
+
+    pub(crate) fn release_retired(&self) {
+        self.0.lock().release_retired();
     }
 
     pub fn before_frame(&self, gpu_encoder: &mut gpu::CommandEncoder) {
@@ -104,21 +117,27 @@ impl PlatformAtlas for BladeAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
 
+        let id = tile.texture_id;
         let Some(texture_slot) = lock.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
 
         if let Some(mut texture) = texture_slot.take() {
+            texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 lock.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
-                texture.destroy(&lock.gpu);
+                // A draw can be superseded before present. Never replay uploads
+                // against a reused slot, or destroy a texture still in flight.
+                lock.initializations.retain(|pending| *pending != id);
+                lock.uploads.retain(|pending| pending.id != id);
+                lock.retired.push(texture);
             } else {
                 *texture_slot = Some(texture);
             }
@@ -333,8 +352,8 @@ impl BladeAtlasTexture {
     }
 
     fn destroy(&mut self, gpu: &gpu::Context) {
-        gpu.destroy_texture(self.raw);
         gpu.destroy_texture_view(self.raw_view);
+        gpu.destroy_texture(self.raw);
     }
 
     fn bytes_per_pixel(&self) -> u8 {

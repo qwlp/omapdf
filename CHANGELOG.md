@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.0.16
+
+- Release unused GPU textures, share library data across tabs, and keep the
+  page raster cache near 128 MiB. A 121-page Wayland test on one NVIDIA GPU
+  ended at 307 MiB of GPU memory, down from 1,075 MiB with 0.0.15.
+- Run searches and saves in the background, cancel obsolete work, and reuse
+  page layouts, highlight geometry, and native rendering resources.
+- Improve PDF annotation export and legacy library imports. Retained originals
+  now live beside the library in `library.json.imports/`. Copy that directory
+  with the library when moving it manually, or use `:export` for a single file.
+- Limit recent documents to 256 and navigation history to 512 steps. Older
+  documents retain their annotations and reading positions.
+- Use sans-serif EPUB body text by default, add a serif option, and improve
+  code listings on narrow pages with the host monospace font.
+
 ## 0.0.15
 
 - Fix startup warnings on systems with newer Fontconfig rules (#3). Portable

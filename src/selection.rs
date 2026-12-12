@@ -94,10 +94,8 @@ impl Span {
             crate::reload::Revision::read(&doc.path)? == doc.revision,
             "Document changed before selected text loaded; select it again"
         );
-        for page in first.page..=last.page {
-            ensure!(!cancel.load(Ordering::Relaxed), "Selection cancelled");
-            doc.ensure_page_text(page)?;
-        }
+        doc.ensure_pages_text(first.page..last.page + 1, cancel)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Selection cancelled");
         ensure!(
             crate::reload::Revision::read(&doc.path)? == doc.revision,
             "Document changed while selected text loaded; select it again"

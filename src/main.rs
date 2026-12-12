@@ -1,4 +1,5 @@
 mod helper;
+mod persistence;
 mod reader;
 mod software_renderer;
 mod workspace;
@@ -111,7 +112,8 @@ fn main() -> anyhow::Result<()> {
     rasterizer.set_sharpness(config.render_sharpness);
     let prepared_library = {
         let library_path = library.clone();
-        std::thread::spawn(move || omapdf::state::Library::load(&library_path).unwrap_or_default())
+        let restore = request.file.is_none();
+        std::thread::spawn(move || workspace::PreparedWorkspace::load(&library_path, restore))
     };
     let prepared = request.file.clone().map(|path| {
         reader::PreparedOpen::new(
@@ -153,7 +155,7 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .detach();
-            let initial_library = prepared_library.join().ok();
+            let initial_library = prepared_library.join().expect("Loading initial workspace");
             let mut initial_handle: Option<WindowHandle<workspace::Workspace>> = None;
             if !daemon || has_initial {
                 let mut initial = vec![request];
@@ -181,8 +183,33 @@ fn main() -> anyhow::Result<()> {
                 while let Some(request) = requests.recv_async().await {
                     let mut pending = vec![request];
                     pending.extend(requests.try_iter());
-                    let _ = cx.update(|cx| {
-                        for request in pending {
+                    for request in pending {
+                        let needs_window = cx
+                            .update(|cx| {
+                                !cx.windows()
+                                    .into_iter()
+                                    .any(|w| w.downcast::<workspace::Workspace>().is_some())
+                            })
+                            .unwrap_or(false);
+                        let mut prepared = None;
+                        if needs_window {
+                            let path = ipc_library.clone();
+                            let config = ipc_config_path.clone();
+                            let restore = request.file.is_none();
+                            prepared = Some(
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        persistence::flush();
+                                        (
+                                            workspace::PreparedWorkspace::load(&path, restore),
+                                            omapdf::config::Config::load(&config)
+                                                .unwrap_or_default(),
+                                        )
+                                    })
+                                    .await,
+                            );
+                        }
+                        let _ = cx.update(|cx| {
                             let target = cx
                                 .active_window()
                                 .and_then(|w| w.downcast::<workspace::Workspace>())
@@ -208,13 +235,14 @@ fn main() -> anyhow::Result<()> {
                                     cx.quit();
                                     return;
                                 }
-                                let fresh_config = omapdf::config::Config::load(&ipc_config_path)
-                                    .unwrap_or_default();
+                                let Some((initial, fresh_config)) = prepared else {
+                                    return;
+                                };
                                 let handle = workspace::open_window_prepared(
                                     ipc_library.clone(),
                                     ipc_config_path.clone(),
                                     fresh_config,
-                                    None,
+                                    initial,
                                     ipc_rasterizer.clone(),
                                     vec![request],
                                     None,
@@ -222,12 +250,13 @@ fn main() -> anyhow::Result<()> {
                                 );
                                 initial_handle = Some(handle);
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             })
             .detach();
             cx.activate(true);
         });
+    persistence::flush();
     Ok(())
 }

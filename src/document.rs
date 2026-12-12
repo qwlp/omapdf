@@ -124,15 +124,10 @@ impl Page {
         pattern
             .find_iter(&text)
             .filter(|matched| !matched.is_empty())
-            .filter_map(|matched| {
-                let start = ranges
-                    .iter()
-                    .position(|range| range.end > matched.start())?;
-                let end = ranges
-                    .iter()
-                    .rposition(|range| range.start < matched.end())?
-                    + 1;
-                Some((start, end))
+            .map(|matched| {
+                let start = ranges.partition_point(|range| range.end <= matched.start());
+                let end = ranges.partition_point(|range| range.start < matched.end());
+                (start, end)
             })
             .collect()
     }
@@ -149,13 +144,16 @@ impl Page {
             return vec![];
         }
         self.words
+            .iter()
+            .map(|word| word.text.to_lowercase())
+            .collect::<Vec<_>>()
             .windows(terms.len())
             .enumerate()
             .filter_map(|(i, words)| {
                 words
                     .iter()
                     .zip(&terms)
-                    .all(|(word, term)| word.text.to_lowercase().contains(term))
+                    .all(|(word, term)| word.contains(term))
                     .then_some((i, i + terms.len()))
             })
             .collect()
@@ -221,13 +219,15 @@ pub struct Document {
     pub reflowable: bool,
     pub epub_options: EpubOptions,
     pub author: String,
-    indexing: Arc<Mutex<()>>,
+    indexing: Arc<parking_lot::Mutex<()>>,
     password: Option<Arc<Password>>,
 }
 
 /// EPUB pagination is independent of screen zoom, so annotations have stable coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EpubOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serif: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub width: f32,
@@ -236,6 +236,7 @@ pub struct EpubOptions {
 impl Default for EpubOptions {
     fn default() -> Self {
         Self {
+            serif: false,
             font_size: 12.,
             line_height: 1.45,
             width: 420.,
@@ -266,19 +267,77 @@ impl EpubOptions {
 // and reapply each document's options before accessing its lazy EPUB chapters.
 // A background indexer releases this lock between pages. Fair handoff prevents
 // it immediately reacquiring the lock and starving foreground opens/renders.
-static NATIVE_ACCESS: parking_lot::FairMutex<Option<f32>> = parking_lot::FairMutex::new(None);
-type NativeAccess<'a> = parking_lot::FairMutexGuard<'a, Option<f32>>;
+static NATIVE_ACCESS: parking_lot::FairMutex<Option<EpubOptions>> =
+    parking_lot::FairMutex::new(None);
+type NativeAccess<'a> = parking_lot::FairMutexGuard<'a, Option<EpubOptions>>;
+
+// Pin one set of font files for lazy chapter layout and subsequent raster workers.
+// File descriptors also keep arbitrary host paths out of the CSS parser.
+fn epub_code_css() -> &'static str {
+    static FONTS: OnceLock<(String, Vec<std::fs::File>)> = OnceLock::new();
+    &FONTS.get_or_init(load_code_fonts).0
+}
+
+fn load_code_fonts() -> (String, Vec<std::fs::File>) {
+    use std::os::fd::AsRawFd;
+    let appearance = crate::appearance::Appearance::load();
+    let mut files = Vec::new();
+    let mut css = String::new();
+    for (pattern, weight, style) in [
+        ("monospace", "normal", "normal"),
+        ("monospace:bold", "bold", "normal"),
+        ("monospace:italic", "normal", "italic"),
+        ("monospace:bold:italic", "bold", "italic"),
+    ] {
+        let path = if pattern == "monospace" {
+            appearance.font_file().map(Path::to_owned)
+        } else {
+            crate::appearance::host_font(pattern)
+                .filter(|(family, _)| family == &appearance.font)
+                .map(|(_, path)| path)
+        };
+        let Some(file) = path.and_then(|path| std::fs::File::open(path).ok()) else {
+            if files.is_empty() {
+                break;
+            }
+            continue;
+        };
+        css.push_str(&format!("@font-face {{ font-family: OmapdfMono; font-weight: {weight}; font-style: {style}; src: url('/proc/self/fd/{}'); }}\n",file.as_raw_fd()));
+        files.push(file);
+    }
+    if !files.is_empty() {
+        css.push_str("pre, pre *, code, code *, kbd, samp, tt, td.codeline, td.codeline * { font-family: OmapdfMono, monospace !important; }");
+    }
+    (css, files)
+}
 
 // MuPDF's HTML table layout evaluates percentage widths on table cells against `em`
 // instead of available table width, causing code-listing tables (e.g. PragProg's
 // `table.processedcode` with `td.codeline { width: 100% }` or Pygments' `highlighttable`)
 // to divide space equally across columns and push code halfway across the page.
-fn epub_user_css(line_height: f32) -> String {
+fn epub_user_css(options: EpubOptions) -> String {
+    let EpubOptions {
+        width,
+        line_height,
+        serif,
+        ..
+    } = options;
+    let code_css = epub_code_css();
+    let family = if serif { "serif" } else { "sans-serif" };
+    // Reclaim space on narrow pages while keeping code proportional to the reader's text size.
+    let margin = (width * 0.04).min(24.);
+    let code_size = (width / 4.).clamp(78., 90.);
     format!(
-        "body {{ line-height: {line_height}; margin: 24pt; }} \
-         img, svg {{ max-width: 100%; }} \
-         pre, pre code {{ white-space: pre-wrap; }} \
-         table.processedcode, .processedcode, table.highlighttable {{ width: auto !important; }} \
+        "{code_css}
+         body {{ font-family: {family}; line-height: {line_height}; margin: 18pt {margin}pt; }}
+         p {{ line-height: {line_height} !important; }}
+         img, svg {{ max-width: 100%; }}
+         pre, pre code, td.codeline {{ white-space: pre-wrap !important; text-align: left; }}
+         pre, pre code {{ overflow-wrap: break-word; }}
+         pre, td.codeline {{ font-size: {code_size}% !important; line-height: 1.25 !important; }}
+         pre code, td.codeline code {{ font-size: 100% !important; }}
+         table.processedcode, .processedcode, table.highlighttable {{ width: auto !important; border-spacing: 0 !important; }}
+         table.processedcode td {{ padding-top: 0 !important; padding-bottom: 0 !important; }}
          td, th {{ width: auto !important; }}"
     )
 }
@@ -286,12 +345,12 @@ fn epub_user_css(line_height: f32) -> String {
 pub(crate) fn native_access(options: EpubOptions) -> Result<NativeAccess<'static>> {
     let mut guard = NATIVE_ACCESS.lock();
     options.validate()?;
-    if *guard != Some(options.line_height) {
+    if *guard != Some(options) {
         let mut context = mupdf::Context::get();
         context.set_text_aa_level(8);
         context.set_graphics_aa_level(8);
-        context.set_user_css(&epub_user_css(options.line_height))?;
-        *guard = Some(options.line_height);
+        context.set_user_css(&epub_user_css(options))?;
+        *guard = Some(options);
     }
     Ok(guard)
 }
@@ -310,6 +369,12 @@ fn open_native(
     Ok(document)
 }
 
+type GeometryCache = std::collections::VecDeque<(String, Arc<[(f32, f32)]>)>;
+fn geometry_cache() -> &'static parking_lot::Mutex<GeometryCache> {
+    static CACHE: std::sync::LazyLock<parking_lot::Mutex<GeometryCache>> =
+        std::sync::LazyLock::new(Default::default);
+    &CACHE
+}
 impl Document {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_options(path, EpubOptions::default())
@@ -390,12 +455,36 @@ impl Document {
             total > 0 && total <= 100_000,
             "Document has no pages or exceeds the page limit"
         );
+        // Chapter-specific margins can change EPUB bounds. Reuse only exact
+        // measurements for this content and typography, never an assumed size.
+        let cached = if eager {
+            None
+        } else {
+            geometry_cache()
+                .lock()
+                .iter()
+                .find(|(key, _)| key == &id)
+                .map(|(_, sizes)| sizes.clone())
+        };
         let mut pages = Vec::with_capacity(total as usize);
         for index in 0..total {
-            let page = native.load_page(index)?;
-            let bounds = page.bounds()?;
-            let width = bounds.x1 - bounds.x0;
-            let height = bounds.y1 - bounds.y0;
+            let loaded = if index == 0
+                || eager
+                || cached
+                    .as_ref()
+                    .is_none_or(|sizes| sizes.len() != total as usize)
+            {
+                let page = native.load_page(index)?;
+                let bounds = page.bounds()?;
+                Some((page, bounds))
+            } else {
+                None
+            };
+            let (width, height) = if let Some((_, bounds)) = &loaded {
+                (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0)
+            } else {
+                cached.as_ref().unwrap()[index as usize]
+            };
             anyhow::ensure!(
                 width.is_finite() && height.is_finite() && width > 0. && height > 0.,
                 "Invalid page geometry"
@@ -407,7 +496,8 @@ impl Document {
                 links: SharedVec::default(),
             };
             if eager || index == 0 {
-                Self::extract_page(&native, index as usize, &content)?;
+                let (page, bounds) = loaded.unwrap();
+                Self::extract_loaded(&page, bounds, &content)?;
             }
             pages.push(content);
         }
@@ -460,6 +550,16 @@ impl Document {
             crate::reload::Revision::read(&path)? == revision,
             "Document changed while opening; waiting for a complete write"
         );
+        if cached.is_none() {
+            let sizes = pages
+                .iter()
+                .map(|p| (p.width, p.height))
+                .collect::<Vec<_>>();
+            let mut geometry = geometry_cache().lock();
+            geometry.retain(|(key, _)| key != &id);
+            geometry.push_front((id.clone(), sizes.into()));
+            geometry.truncate(8);
+        }
         if let Some(password) = &password {
             let mut sessions = PASSWORDS
                 .lock()
@@ -478,7 +578,7 @@ impl Document {
             reflowable,
             epub_options: options,
             author,
-            indexing: Arc::new(Mutex::new(())),
+            indexing: Default::default(),
         })
     }
     pub fn text_ready(&self, page: usize) -> bool {
@@ -510,14 +610,38 @@ impl Document {
         self.ensure_all_text_until(&std::sync::atomic::AtomicBool::new(false))
     }
     pub fn ensure_all_text_until(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
-        if self.indexed_pages() == self.pages.len() {
+        self.ensure_pages_text(0..self.pages.len(), cancel)
+    }
+    pub fn ensure_pages_text(
+        &self,
+        range: std::ops::Range<usize>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        anyhow::ensure!(range.end <= self.pages.len(), "Page out of range");
+        let done = || {
+            cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || range.clone().all(|i| self.text_ready(i))
+        };
+        if done() {
             return Ok(());
         }
-        let _indexing = self
-            .indexing
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Text index worker failed"))?;
-        if self.indexed_pages() == self.pages.len() {
+        // Small selections may run ahead of a full-document indexer.
+        let _indexing = if range.len() == self.pages.len() {
+            Some(loop {
+                if let Some(lock) = self
+                    .indexing
+                    .try_lock_for(std::time::Duration::from_millis(15))
+                {
+                    break lock;
+                }
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+            })
+        } else {
+            None
+        };
+        if done() {
             return Ok(());
         }
         let native = {
@@ -529,7 +653,8 @@ impl Document {
                 self.password.as_deref(),
             )?
         };
-        for (index, page) in self.pages.iter().enumerate() {
+        for index in range {
+            let page = &self.pages[index];
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
@@ -540,9 +665,15 @@ impl Document {
         }
         Ok(())
     }
-    fn extract_page(native: &mupdf::Document, index: usize, output: &Page) -> Result<()> {
+    pub(crate) fn extract_page(
+        native: &mupdf::Document,
+        index: usize,
+        output: &Page,
+    ) -> Result<()> {
         let page = native.load_page(index as i32)?;
-        let bounds = page.bounds()?;
+        Self::extract_loaded(&page, page.bounds()?, output)
+    }
+    fn extract_loaded(page: &mupdf::Page, bounds: mupdf::Rect, output: &Page) -> Result<()> {
         let rect = |r: mupdf::Rect| Rect {
             x: r.x0 - bounds.x0,
             y: r.y0 - bounds.y0,
@@ -695,16 +826,19 @@ impl Document {
         if number.is_empty() {
             return None;
         }
-        let mut candidates = vec![];
+        let bracket = format!("[{number}]");
+        let paren = format!("({number})");
+        let mut best = None;
         for (p, content) in self.pages.iter().enumerate() {
             for (i, word) in content.words.iter().enumerate() {
                 if p == page && i.abs_diff(index) < 3 {
                     continue;
                 }
                 let matches = if let Some(kind) = &kind {
+                    let prefix = kind.trim_end_matches('.');
                     word.text
-                        .to_lowercase()
-                        .starts_with(kind.trim_end_matches('.'))
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
                         && content.words.get(i + 1).is_some_and(|w| {
                             w.text
                                 .trim_matches(|c: char| !c.is_alphanumeric() && c != '.')
@@ -712,17 +846,19 @@ impl Document {
                                 == number
                         })
                 } else {
-                    word.text == format!("[{number}]") || word.text == format!("({number})")
+                    word.text == bracket || word.text == paren
                 };
                 if matches {
                     let line_start =
                         i == 0 || (content.words[i - 1].rect.y - word.rect.y).abs() > 3.;
-                    candidates.push((!line_start, p.abs_diff(page), p, i));
+                    let rank = (!line_start, p.abs_diff(page), p, i);
+                    if best.is_none_or(|old| rank < old) {
+                        best = Some(rank);
+                    }
                 }
             }
         }
-        candidates.sort_unstable();
-        candidates.first().map(|&(_, _, p, i)| (p, i))
+        best.map(|(_, _, p, i)| (p, i))
     }
 }
 

@@ -74,12 +74,7 @@ fn close_rect(a: Rect, b: Rect) -> bool {
         .iter()
         .all(|delta| delta.abs() <= 0.15)
 }
-fn same_highlight(a: &Highlight, b: &Highlight) -> bool {
-    if a.page != b.page || a.kind != b.kind {
-        return false;
-    }
-    let a = crate::highlight::line_boxes(&a.rects);
-    let b = crate::highlight::line_boxes(&b.rects);
+fn same_lines(a: &[Rect], b: &[Rect]) -> bool {
     a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| close_rect(*a, *b)))
 }
 fn same_bookmark(a: &Bookmark, b: &Bookmark) -> bool {
@@ -184,9 +179,15 @@ fn write_meta(
     Ok(())
 }
 
-fn read_native(doc: &Document, native: &PdfDocument, colors: &[u32; 26]) -> Result<Imported> {
+fn read_native(
+    doc: &Document,
+    native: &PdfDocument,
+    colors: &[u32; 26],
+    extract_text: bool,
+) -> Result<Imported> {
     let mut result = Imported::default();
     for index in 0..doc.pages.len() {
+        let _access = crate::document::native_access(doc.epub_options)?;
         let page = PdfPage::try_from(native.load_page(index as i32)?)?;
         let origin = page.bounds()?;
         let mut words = None;
@@ -203,12 +204,12 @@ fn read_native(doc: &Document, native: &PdfDocument, colors: &[u32; 26]) -> Resu
                     if rects.is_empty() {
                         continue;
                     }
-                    if words.is_none() {
+                    if extract_text && words.is_none() {
                         words = Some(page.words(Default::default())?);
                     }
                     let selected = words
-                        .as_ref()
-                        .unwrap()
+                        .as_deref()
+                        .unwrap_or_default()
                         .iter()
                         .filter(|word| {
                             let r = local_rect(word.bounds, origin);
@@ -290,7 +291,8 @@ pub fn read(doc: &Document, colors: &[u32; 26]) -> Result<Imported> {
     let _access = crate::document::native_access(doc.epub_options)?;
     let mut native = PdfDocument::open(doc.path.to_str().context("PDF path must be UTF-8")?)?;
     doc.authenticate_native(&mut native)?;
-    let imported = read_native(doc, &native, colors)?;
+    drop(_access);
+    let imported = read_native(doc, &native, colors, true)?;
     ensure!(
         crate::reload::Revision::read(&doc.path)? == doc.revision,
         "Document changed during annotation import; retry after reload"
@@ -310,26 +312,81 @@ pub fn merge(library: &mut Library, id: &str, imported: Imported) -> Result<(usi
         .documents
         .get_mut(id)
         .context("Document is no longer in the library")?;
+    use std::collections::HashMap;
+    let mut identities = HashMap::new();
+    let mut by_page = HashMap::new();
+    let mut lines = Vec::new();
+    for (i, h) in state.highlights.iter().enumerate() {
+        for key in crate::state::ids(&h.meta) {
+            identities.entry(key.to_owned()).or_insert(i);
+        }
+        by_page
+            .entry((h.page, h.kind))
+            .or_insert_with(Vec::new)
+            .push(i);
+        lines.push(std::sync::OnceLock::new());
+    }
     let mut highlights = 0;
-    for highlight in imported.highlights {
-        if let Some(existing) = state.highlights.iter_mut().find(|existing| {
-            existing.meta.same_identity(&highlight.meta)
-                || (same_highlight(existing, &highlight) && existing.note == highlight.note)
-        }) {
-            existing.meta.absorb_identity(&highlight.meta);
+    for h in imported.highlights {
+        let geometry = std::sync::OnceLock::new();
+        let found = crate::state::ids(&h.meta)
+            .find_map(|key| identities.get(key).copied())
+            .or_else(|| {
+                by_page.get(&(h.page, h.kind))?.iter().copied().find(|&i| {
+                    let old = &state.highlights[i];
+                    old.note == h.note
+                        && same_lines(
+                            lines[i].get_or_init(|| crate::highlight::line_boxes(&old.rects)),
+                            geometry.get_or_init(|| crate::highlight::line_boxes(&h.rects)),
+                        )
+                })
+            });
+        let i = found.unwrap_or(state.highlights.len());
+        for key in crate::state::ids(&h.meta) {
+            identities.entry(key.to_owned()).or_insert(i);
+        }
+        if let Some(old) = state.highlights.get_mut(i) {
+            old.meta.absorb_identity(&h.meta);
         } else {
-            state.highlights.push(highlight);
+            by_page.entry((h.page, h.kind)).or_default().push(i);
+            lines.push(geometry);
+            state.highlights.push(h);
             highlights += 1;
         }
     }
+    identities.clear();
+    let mut destinations = HashMap::new();
+    for (i, b) in library.bookmarks.iter().enumerate() {
+        for key in crate::state::ids(&b.meta) {
+            identities.entry(key.to_owned()).or_insert(i);
+        }
+        if b.location.document == id {
+            destinations
+                .entry(b.location.page)
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+    }
     let mut bookmarks = 0;
-    for bookmark in imported.bookmarks {
-        if let Some(existing) = library.bookmarks.iter_mut().find(|existing| {
-            existing.meta.same_identity(&bookmark.meta) || same_bookmark(existing, &bookmark)
-        }) {
-            existing.meta.absorb_identity(&bookmark.meta);
+    for b in imported.bookmarks {
+        let found = crate::state::ids(&b.meta)
+            .find_map(|key| identities.get(key).copied())
+            .or_else(|| {
+                destinations
+                    .get(&b.location.page)?
+                    .iter()
+                    .copied()
+                    .find(|&i| same_bookmark(&library.bookmarks[i], &b))
+            });
+        let i = found.unwrap_or(library.bookmarks.len());
+        for key in crate::state::ids(&b.meta) {
+            identities.entry(key.to_owned()).or_insert(i);
+        }
+        if let Some(old) = library.bookmarks.get_mut(i) {
+            old.meta.absorb_identity(&b.meta);
         } else {
-            library.bookmarks.push(bookmark);
+            destinations.entry(b.location.page).or_default().push(i);
+            library.bookmarks.push(b);
             bookmarks += 1;
         }
     }
@@ -361,10 +418,12 @@ pub fn embed(
     let _access = crate::document::native_access(doc.epub_options)?;
     let mut native = PdfDocument::open(doc.path.to_str().context("PDF path must be UTF-8")?)?;
     doc.authenticate_native(&mut native)?;
+    drop(_access);
     // Remove deleted annotations in the output document's memory only.
     // The original PDF and unrelated embedded annotations remain unchanged.
     if !library.deleted_annotations.is_empty() {
         for index in 0..doc.pages.len() {
+            let _access = crate::document::native_access(doc.epub_options)?;
             let mut page = PdfPage::try_from(native.load_page(index as i32)?)?;
             let mut removed = Vec::new();
             for annotation in page.annotations() {
@@ -380,181 +439,231 @@ pub fn embed(
             }
         }
     }
-    let existing = read_native(doc, &native, colors)?;
+    let existing = read_native(doc, &native, colors, false)?;
     let state = library
         .documents
         .get(&doc.id)
         .context("No annotations for this document")?;
-    let mut highlights = 0;
-    for highlight in &state.highlights {
-        let matches: Vec<_> = existing
-            .highlights
-            .iter()
-            .enumerate()
-            .filter(|(_, old)| same_highlight(old, highlight))
-            .collect();
-        let index = existing
-            .highlights
-            .iter()
-            .position(|old| old.meta.same_identity(&highlight.meta))
-            .or_else(|| {
-                matches
-                    .iter()
-                    .find(|(_, old)| old.note == highlight.note)
-                    .map(|(index, _)| *index)
-            })
-            .or_else(|| {
-                if matches.len() == 1 {
-                    Some(matches[0].0)
-                } else {
-                    None
-                }
-            });
-        ensure!(
-            index.is_some() || matches.is_empty(),
-            "Overlapping embedded highlights cannot be identified uniquely; import their annotation identities before editing"
-        );
-        if let Some(index) = index {
-            let desired = highlight.note.as_deref().unwrap_or("");
-            let changed = existing.highlights[index].note.as_deref().unwrap_or("") != desired;
-            let mut page = PdfPage::try_from(native.load_page(highlight.page as i32)?)?;
-            for mut annotation in page.annotations() {
-                if annotation.xref()? == existing.highlight_xrefs[index] {
+    use std::collections::{BTreeMap, HashMap};
+    let mut pages = BTreeMap::new();
+    for h in &state.highlights {
+        pages
+            .entry(h.page)
+            .or_insert_with(|| (vec![], vec![]))
+            .0
+            .push(h);
+    }
+    for b in library
+        .bookmarks
+        .iter()
+        .filter(|b| b.location.document == doc.id)
+    {
+        pages
+            .entry(b.location.page)
+            .or_insert_with(|| (vec![], vec![]))
+            .1
+            .push(b);
+    }
+    let mut candidates = HashMap::new();
+    let mut highlight_ids = HashMap::new();
+    let mut lines = Vec::new();
+    for (i, h) in existing.highlights.iter().enumerate() {
+        candidates
+            .entry((h.page, h.kind))
+            .or_insert_with(Vec::new)
+            .push(i);
+        lines.push(crate::highlight::line_boxes(&h.rects));
+        for id in crate::state::ids(&h.meta) {
+            highlight_ids.insert((h.page, id), i);
+        }
+    }
+    let mut bookmarks_by_page = HashMap::new();
+    let mut bookmark_ids = HashMap::new();
+    for (i, b) in existing.bookmarks.iter().enumerate() {
+        bookmarks_by_page
+            .entry(b.location.page)
+            .or_insert_with(Vec::new)
+            .push(i);
+        for id in crate::state::ids(&b.meta) {
+            bookmark_ids.insert((b.location.page, id), i);
+        }
+    }
+    let (mut highlights, mut bookmarks) = (0, 0);
+    for (number, (page_highlights, page_bookmarks)) in pages {
+        ensure!(number < doc.pages.len(), "Annotation page is out of range");
+        let _access = crate::document::native_access(doc.epub_options)?;
+        let mut page = PdfPage::try_from(native.load_page(number as i32)?)?;
+        let mut annotations = HashMap::new();
+        for annotation in page.annotations() {
+            annotations.insert(annotation.xref()?, annotation);
+        }
+        for highlight in page_highlights {
+            let rects = crate::highlight::line_boxes(&highlight.rects);
+            let identity = crate::state::ids(&highlight.meta)
+                .find_map(|id| highlight_ids.get(&(number, id)).copied());
+            let matches: Vec<_> = candidates
+                .get(&(number, highlight.kind))
+                .filter(|_| identity.is_none())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&i| same_lines(&lines[i], &rects))
+                .map(|i| (i, &existing.highlights[i]))
+                .collect();
+            let index = identity
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .find(|(_, old)| old.note == highlight.note)
+                        .map(|(index, _)| *index)
+                })
+                .or_else(|| {
+                    if matches.len() == 1 {
+                        Some(matches[0].0)
+                    } else {
+                        None
+                    }
+                });
+            ensure!(
+                index.is_some() || matches.is_empty(),
+                "Overlapping embedded highlights cannot be identified uniquely; import their annotation identities before editing"
+            );
+            if let Some(index) = index {
+                let desired = highlight.note.as_deref().unwrap_or("");
+                let changed = existing.highlights[index].note.as_deref().unwrap_or("") != desired;
+
+                if let Some(annotation) = annotations.get_mut(&existing.highlight_xrefs[index]) {
                     if changed {
                         annotation.set_contents(desired)?;
                     }
                     write_meta(
-                        &annotation,
+                        annotation,
                         &native,
                         &highlight.meta,
                         &serde_json::to_value(highlight)?,
                     )?;
                     annotation.update()?;
-                    break;
                 }
+                highlights += usize::from(changed);
+                continue;
             }
-            page.update()?;
-            highlights += usize::from(changed);
-            continue;
+            let dimensions = doc
+                .pages
+                .get(highlight.page)
+                .context("Highlight page is out of range")?;
+
+            ensure!(!rects.is_empty(), "Highlight has no valid geometry");
+
+            let origin = page.bounds()?;
+            let quads: Vec<mupdf::Quad> = rects
+                .iter()
+                .map(|rect| {
+                    mupdf::Rect::new(
+                        rect.x + origin.x0,
+                        rect.y + origin.y0,
+                        rect.x + rect.width + origin.x0,
+                        rect.y + rect.height + origin.y0,
+                    )
+                    .into()
+                })
+                .collect();
+            ensure!(
+                rects.iter().all(|r| r.x >= -1.
+                    && r.y >= -1.
+                    && r.x + r.width <= dimensions.width + 1.
+                    && r.y + r.height <= dimensions.height + 1.),
+                "Highlight extends outside its PDF page"
+            );
+            let mut annotation = if highlight.kind == '_' {
+                page.add_strikeout_annotation(quads)?
+            } else if highlight.kind.is_ascii_uppercase() {
+                page.add_underline_annotation(quads)?
+            } else {
+                page.add_highlight_annotation(quads)?
+            };
+            let index = (highlight.kind.to_ascii_lowercase() as usize)
+                .saturating_sub('a' as usize)
+                .min(25);
+            let [red, green, blue] = palette_rgb(colors[index]);
+            annotation.set_color(AnnotationColor::Rgb { red, green, blue })?;
+            annotation.set_opacity(0.35)?;
+            annotation.set_contents(highlight.note.as_deref().unwrap_or(""))?;
+            annotation.set_author("Omapdf")?;
+            write_meta(
+                &annotation,
+                &native,
+                &highlight.meta,
+                &serde_json::to_value(highlight)?,
+            )?;
+            annotation.object().dict_put(
+                "OmapdfHighlightType",
+                native.new_string(&highlight.kind.to_string())?,
+            )?;
+            annotation.update()?;
+
+            highlights += 1;
         }
-        let dimensions = doc
-            .pages
-            .get(highlight.page)
-            .context("Highlight page is out of range")?;
-        let rects = crate::highlight::line_boxes(&highlight.rects);
-        ensure!(!rects.is_empty(), "Highlight has no valid geometry");
-        let mut page = PdfPage::try_from(native.load_page(highlight.page as i32)?)?;
-        let origin = page.bounds()?;
-        let quads: Vec<mupdf::Quad> = rects
-            .iter()
-            .map(|rect| {
-                mupdf::Rect::new(
-                    rect.x + origin.x0,
-                    rect.y + origin.y0,
-                    rect.x + rect.width + origin.x0,
-                    rect.y + rect.height + origin.y0,
-                )
-                .into()
-            })
-            .collect();
-        ensure!(
-            rects.iter().all(|r| r.x >= -1.
-                && r.y >= -1.
-                && r.x + r.width <= dimensions.width + 1.
-                && r.y + r.height <= dimensions.height + 1.),
-            "Highlight extends outside its PDF page"
-        );
-        let mut annotation = if highlight.kind == '_' {
-            page.add_strikeout_annotation(quads)?
-        } else if highlight.kind.is_ascii_uppercase() {
-            page.add_underline_annotation(quads)?
-        } else {
-            page.add_highlight_annotation(quads)?
-        };
-        let index = (highlight.kind.to_ascii_lowercase() as usize)
-            .saturating_sub('a' as usize)
-            .min(25);
-        let [red, green, blue] = palette_rgb(colors[index]);
-        annotation.set_color(AnnotationColor::Rgb { red, green, blue })?;
-        annotation.set_opacity(0.35)?;
-        annotation.set_contents(highlight.note.as_deref().unwrap_or(""))?;
-        annotation.set_author("Omapdf")?;
-        write_meta(
-            &annotation,
-            &native,
-            &highlight.meta,
-            &serde_json::to_value(highlight)?,
-        )?;
-        annotation.object().dict_put(
-            "OmapdfHighlightType",
-            native.new_string(&highlight.kind.to_string())?,
-        )?;
-        annotation.update()?;
-        page.update()?;
-        highlights += 1;
-    }
-    let mut bookmarks = 0;
-    for bookmark in library
-        .bookmarks
-        .iter()
-        .filter(|b| b.location.document == doc.id)
-    {
-        if let Some(index) = existing
-            .bookmarks
-            .iter()
-            .position(|old| old.meta.same_identity(&bookmark.meta) || same_bookmark(old, bookmark))
-        {
-            let changed = existing.bookmarks[index].name != bookmark.name;
-            let mut page = PdfPage::try_from(native.load_page(bookmark.location.page as i32)?)?;
-            for mut annotation in page.annotations() {
-                if annotation.xref()? == existing.bookmark_xrefs[index] {
+        for bookmark in page_bookmarks {
+            if let Some(index) = crate::state::ids(&bookmark.meta)
+                .find_map(|id| bookmark_ids.get(&(number, id)).copied())
+                .or_else(|| {
+                    bookmarks_by_page
+                        .get(&number)?
+                        .iter()
+                        .copied()
+                        .find(|&i| same_bookmark(&existing.bookmarks[i], bookmark))
+                })
+            {
+                let changed = existing.bookmarks[index].name != bookmark.name;
+
+                if let Some(annotation) = annotations.get_mut(&existing.bookmark_xrefs[index]) {
                     if changed {
                         annotation.set_contents(&bookmark.name)?;
                     }
                     write_meta(
-                        &annotation,
+                        annotation,
                         &native,
                         &bookmark.meta,
                         &serde_json::to_value(bookmark)?,
                     )?;
                     annotation.update()?;
-                    break;
                 }
+                bookmarks += usize::from(changed);
+                continue;
             }
-            page.update()?;
-            bookmarks += usize::from(changed);
-            continue;
+            let dimensions = doc
+                .pages
+                .get(bookmark.location.page)
+                .context("Bookmark page is out of range")?;
+
+            let origin = page.bounds()?;
+            let x = (-bookmark.location.offset[0] * dimensions.width)
+                .clamp(0., (dimensions.width - 18.).max(0.))
+                + origin.x0;
+            let y = (-bookmark.location.offset[1] * dimensions.width)
+                .clamp(0., (dimensions.height - 18.).max(0.))
+                + origin.y0;
+            let mut annotation = page.create_annotation(PdfAnnotationType::Text)?;
+            annotation.set_rect(mupdf::Rect::new(x, y, x + 18., y + 18.))?;
+            annotation.set_contents(&bookmark.name)?;
+            annotation.set_author("Omapdf")?;
+            write_meta(
+                &annotation,
+                &native,
+                &bookmark.meta,
+                &serde_json::to_value(bookmark)?,
+            )?;
+            annotation.update()?;
+
+            bookmarks += 1;
         }
-        let dimensions = doc
-            .pages
-            .get(bookmark.location.page)
-            .context("Bookmark page is out of range")?;
-        let mut page = PdfPage::try_from(native.load_page(bookmark.location.page as i32)?)?;
-        let origin = page.bounds()?;
-        let x = (-bookmark.location.offset[0] * dimensions.width)
-            .clamp(0., (dimensions.width - 18.).max(0.))
-            + origin.x0;
-        let y = (-bookmark.location.offset[1] * dimensions.width)
-            .clamp(0., (dimensions.height - 18.).max(0.))
-            + origin.y0;
-        let mut annotation = page.create_annotation(PdfAnnotationType::Text)?;
-        annotation.set_rect(mupdf::Rect::new(x, y, x + 18., y + 18.))?;
-        annotation.set_contents(&bookmark.name)?;
-        annotation.set_author("Omapdf")?;
-        write_meta(
-            &annotation,
-            &native,
-            &bookmark.meta,
-            &serde_json::to_value(bookmark)?,
-        )?;
-        annotation.update()?;
         page.update()?;
-        bookmarks += 1;
     }
     ensure!(
         crate::reload::Revision::read(&doc.path)? == doc.revision,
         "Document changed during export; retry after reload"
     );
+    let _access = crate::document::native_access(doc.epub_options)?;
     native.save(
         temporary
             .path()
@@ -565,6 +674,8 @@ pub fn embed(
         crate::reload::Revision::read(&doc.path)? == doc.revision,
         "Document changed while saving annotations; retry after reload"
     );
+    drop(native);
+    drop(_access);
     temporary.as_file().sync_all()?;
     temporary
         .persist_noclobber(destination)

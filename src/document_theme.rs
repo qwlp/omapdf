@@ -28,15 +28,31 @@ impl DocumentTheme {
             (color & 255) as f32 / 255.,
         ]
     }
-    fn map(self, rgb: [f32; 3], text: bool) -> Option<[f32; 3]> {
+}
+struct Palette {
+    bg: [f32; 3],
+    fg: [f32; 3],
+    accent: [f32; 3],
+}
+impl From<DocumentTheme> for Palette {
+    fn from(theme: DocumentTheme) -> Self {
+        Self {
+            bg: DocumentTheme::rgb(theme.background),
+            fg: DocumentTheme::rgb(theme.foreground),
+            accent: DocumentTheme::rgb(theme.accent),
+        }
+    }
+}
+impl Palette {
+    fn map(&self, rgb: [f32; 3], text: bool) -> Option<[f32; 3]> {
         let min = rgb.iter().copied().fold(f32::INFINITY, f32::min);
         let max = rgb.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         if max - min > 24. / 255. {
-            return text.then(|| Self::rgb(self.accent));
+            return text.then_some(self.accent);
         }
         let light = (rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722).clamp(0., 1.);
-        let bg = Self::rgb(self.background);
-        let fg = Self::rgb(self.foreground);
+        let bg = self.bg;
+        let fg = self.fg;
         Some(std::array::from_fn(|i| {
             fg[i] * (1. - light) + bg[i] * light
         }))
@@ -62,7 +78,8 @@ pub fn render(list: &DisplayList, matrix: &Matrix, theme: DocumentTheme) -> Resu
     let target = Device::from_pixmap(&pixmap)?;
     let filter = Device::from_native(ThemedDevice {
         target,
-        theme,
+        theme: theme.into(),
+        rgb: Colorspace::device_rgb(),
         errors: errors.clone(),
         mask_depth: 0,
     })?;
@@ -75,7 +92,8 @@ pub fn render(list: &DisplayList, matrix: &Matrix, theme: DocumentTheme) -> Resu
 }
 struct ThemedDevice {
     target: Device,
-    theme: DocumentTheme,
+    theme: Palette,
+    rgb: Colorspace,
     errors: Rc<RefCell<Option<Error>>>,
     mask_depth: usize,
 }
@@ -95,8 +113,15 @@ impl ThemedDevice {
         if self.mask_depth > 0 {
             return None;
         }
-        match cs.convert_color(color, &Colorspace::device_rgb(), None, cp) {
-            Ok(rgb) => self.theme.map([rgb[0], rgb[1], rgb[2]], text),
+        if cs.is_device_gray() {
+            return self.theme.map([color[0]; 3], text);
+        }
+        if cs.is_device() && cs.is_rgb() {
+            return self.theme.map([color[0], color[1], color[2]], text);
+        }
+        let mut rgb = [0.; 3];
+        match cs.convert_color_into(color, &self.rgb, &mut rgb, None, cp) {
+            Ok(_) => self.theme.map(rgb, text),
             Err(error) => {
                 self.errors.borrow_mut().get_or_insert(error);
                 None
@@ -117,15 +142,10 @@ impl NativeDevice for ThemedDevice {
         cp: ColorParams,
     ) {
         if let Some(rgb) = self.color(cs, color, cp, false) {
-            self.record(self.target.fill_path(
-                path,
-                even_odd,
-                &ctm,
-                &Colorspace::device_rgb(),
-                &rgb,
-                alpha,
-                cp,
-            ));
+            self.record(
+                self.target
+                    .fill_path(path, even_odd, &ctm, &self.rgb, &rgb, alpha, cp),
+            );
         } else {
             self.record(
                 self.target
@@ -144,15 +164,10 @@ impl NativeDevice for ThemedDevice {
         cp: ColorParams,
     ) {
         if let Some(rgb) = self.color(cs, color, cp, false) {
-            self.record(self.target.stroke_path(
-                path,
-                stroke,
-                &ctm,
-                &Colorspace::device_rgb(),
-                &rgb,
-                alpha,
-                cp,
-            ));
+            self.record(
+                self.target
+                    .stroke_path(path, stroke, &ctm, &self.rgb, &rgb, alpha, cp),
+            );
         } else {
             self.record(
                 self.target
@@ -170,14 +185,10 @@ impl NativeDevice for ThemedDevice {
         cp: ColorParams,
     ) {
         if let Some(rgb) = self.color(cs, color, cp, true) {
-            self.record(self.target.fill_text(
-                text,
-                &ctm,
-                &Colorspace::device_rgb(),
-                &rgb,
-                alpha,
-                cp,
-            ));
+            self.record(
+                self.target
+                    .fill_text(text, &ctm, &self.rgb, &rgb, alpha, cp),
+            );
         } else {
             self.record(self.target.fill_text(text, &ctm, cs, color, alpha, cp));
         }
@@ -193,15 +204,10 @@ impl NativeDevice for ThemedDevice {
         cp: ColorParams,
     ) {
         if let Some(rgb) = self.color(cs, color, cp, true) {
-            self.record(self.target.stroke_text(
-                text,
-                stroke,
-                &ctm,
-                &Colorspace::device_rgb(),
-                &rgb,
-                alpha,
-                cp,
-            ));
+            self.record(
+                self.target
+                    .stroke_text(text, stroke, &ctm, &self.rgb, &rgb, alpha, cp),
+            );
         } else {
             self.record(
                 self.target
@@ -327,7 +333,7 @@ mod tests {
     use super::*;
     #[test]
     fn colors_are_classified_per_object_before_antialiasing() {
-        let theme = DocumentTheme::new(0x102030, 0xe0c0a0, 0x9080e0);
+        let theme = Palette::from(DocumentTheme::new(0x102030, 0xe0c0a0, 0x9080e0));
         assert_eq!(
             theme.map([1.; 3], false),
             Some(DocumentTheme::rgb(0x102030))

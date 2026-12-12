@@ -64,17 +64,23 @@ impl Cache {
         let bytes = image.as_bytes(0).map_or(0, <[u8]>::len);
         self.bytes += bytes;
         self.entries.push_front(Entry { key, image, bytes });
-        while self.bytes > 192 * 1024 * 1024 && self.entries.len() > 1 {
+        // Reserve headroom for the native store and atlas copies. Keep one
+        // oversized current page so it does not trigger a render loop.
+        while self.bytes > 128 * 1024 * 1024 && self.entries.len() > 1 {
             if let Some(entry) = self.entries.pop_back() {
                 self.bytes -= entry.bytes;
             }
         }
     }
 }
+struct Reply {
+    sender: mpsc::Sender<Result<Arc<RenderImage>>>,
+    owner: std::sync::Weak<()>,
+}
 struct Work {
     document: Arc<Document>,
     key: Key,
-    reply: Option<mpsc::Sender<Result<Arc<RenderImage>>>>,
+    replies: Vec<Reply>,
 }
 
 #[derive(Default)]
@@ -82,6 +88,7 @@ struct Queue {
     foreground: VecDeque<Work>,
     prefetch: VecDeque<Work>,
     stop: bool,
+    released: std::collections::HashSet<String>,
 }
 
 pub struct Rasterizer {
@@ -110,7 +117,7 @@ impl Rasterizer {
         let worker = std::thread::Builder::new()
             .name("pdf-raster".into())
             .spawn(move || {
-                let mut documents: VecDeque<(String, NativeDocument)> = VecDeque::new();
+                let mut active: Option<(String, NativeDocument)> = None;
                 let mut resizer = fast_image_resize::Resizer::new();
                 let (lock, condvar) = &*worker_queue;
                 loop {
@@ -120,8 +127,26 @@ impl Rasterizer {
                             if state.stop || worker_stop.load(Ordering::Acquire) {
                                 return;
                             }
+                            if !state.released.is_empty() {
+                                if active
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| state.released.contains(id))
+                                {
+                                    active = None;
+                                    resizer.reset_internal_buffers();
+                                }
+                                let mut cache = worker_cache.lock();
+                                cache
+                                    .entries
+                                    .retain(|e| !state.released.contains(&e.key.document));
+                                cache.bytes = cache.entries.iter().map(|e| e.bytes).sum();
+                                state.released.clear();
+                            }
                             if let Some(work) = state.foreground.pop_front() {
-                                break work;
+                                if work.replies.iter().any(|r| r.owner.strong_count() > 0) {
+                                    break work;
+                                }
+                                continue;
                             }
                             if let Some(work) = state.prefetch.pop_front() {
                                 break work;
@@ -133,18 +158,14 @@ impl Rasterizer {
                         if let Some(image) = worker_cache.lock().get(&work.key) {
                             return Ok(image);
                         }
-                        let index = documents
-                            .iter()
-                            .position(|(id, _)| id == &work.key.document);
-                        if let Some(index) = index {
-                            let entry = documents.remove(index).unwrap();
-                            documents.push_front(entry);
-                        } else {
-                            documents.push_front((
+                        if active
+                            .as_ref()
+                            .is_none_or(|(id, _)| id != &work.key.document)
+                        {
+                            active = Some((
                                 work.key.document.clone(),
                                 NativeDocument::open(&work.document)?,
                             ));
-                            documents.truncate(4);
                         }
                         let page = work
                             .document
@@ -169,10 +190,23 @@ impl Rasterizer {
                                 as u32)
                                 .min(max_width)
                                 .max(64);
-                        let source =
-                            documents[0]
-                                .1
-                                .render(work.key.page, sample_width, work.key.theme)?;
+                        let source = active.as_mut().unwrap().1.render(
+                            work.key.page,
+                            sample_width,
+                            work.key.theme,
+                        )?;
+                        // The worker already has the unlocked, laid-out document open.
+                        if !work.replies.is_empty()
+                            && !work.document.text_ready(work.key.page)
+                            && let Ok(_access) =
+                                crate::document::native_access(work.document.epub_options)
+                        {
+                            let _ = Document::extract_page(
+                                &active.as_ref().unwrap().1.document,
+                                work.key.page,
+                                page,
+                            );
+                        }
                         let mut pixels = if source.width() == work.key.width
                             && (work.key.quality == 100 || source.height() == final_height)
                         {
@@ -215,8 +249,16 @@ impl Rasterizer {
                         worker_cache.lock().insert(work.key, image.clone());
                         Ok(image)
                     })();
-                    if let Some(reply) = work.reply {
-                        let _ = reply.send(result);
+                    if resizer.size_of_internal_buffers() > 32 * 1024 * 1024 {
+                        resizer.reset_internal_buffers();
+                    }
+                    for reply in work.replies {
+                        let _ = reply.sender.send(
+                            result
+                                .as_ref()
+                                .cloned()
+                                .map_err(|e| anyhow::anyhow!("{e:#}")),
+                        );
                     }
                 }
             })
@@ -231,6 +273,13 @@ impl Rasterizer {
             queue,
             cache,
         }
+    }
+    pub fn release_document(&self, id: &str) {
+        let (lock, cv) = &*self.queue;
+        let mut queue = lock.lock();
+        queue.prefetch.retain(|work| work.key.document != id);
+        queue.released.insert(id.into());
+        cv.notify_one();
     }
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
@@ -318,6 +367,18 @@ impl Rasterizer {
         width: u32,
         dark: bool,
     ) -> Result<Arc<RenderImage>> {
+        let owner = Arc::new(());
+        self.render_while(document, page, width, dark, Arc::downgrade(&owner))
+    }
+    /// The caller keeps the owner alive only while this page is still wanted.
+    pub fn render_while(
+        &self,
+        document: Arc<Document>,
+        page: usize,
+        width: u32,
+        dark: bool,
+        owner: std::sync::Weak<()>,
+    ) -> Result<Arc<RenderImage>> {
         anyhow::ensure!(!self.stop.load(Ordering::Acquire), "PDF renderer is closed");
         let key = self.make_key(&document, page, width, dark);
         if let Some(image) = self.cache.lock().get(&key) {
@@ -328,11 +389,23 @@ impl Rasterizer {
             let (lock, condvar) = &*self.queue;
             let mut state = lock.lock();
             anyhow::ensure!(!state.stop, "PDF worker stopped");
-            state.foreground.push_back(Work {
-                document,
-                key,
-                reply: Some(reply),
-            });
+            let reply = Reply {
+                sender: reply,
+                owner,
+            };
+            state
+                .foreground
+                .retain(|work| work.replies.iter().any(|r| r.owner.strong_count() > 0));
+            if let Some(work) = state.foreground.iter_mut().find(|w| w.key == key) {
+                work.replies.push(reply);
+            } else {
+                state.prefetch.retain(|w| w.key != key);
+                state.foreground.push_back(Work {
+                    document,
+                    key,
+                    replies: vec![reply],
+                });
+            }
             condvar.notify_one();
         }
         result.recv().context("PDF worker stopped")?
@@ -347,7 +420,13 @@ impl Rasterizer {
         }
         let (lock, condvar) = &*self.queue;
         let mut state = lock.lock();
-        if state.stop || state.prefetch.iter().any(|work| work.key == key) {
+        if state.stop
+            || state
+                .prefetch
+                .iter()
+                .chain(&state.foreground)
+                .any(|work| work.key == key)
+        {
             return;
         }
         if state.prefetch.len() >= 6 {
@@ -356,7 +435,7 @@ impl Rasterizer {
         state.prefetch.push_back(Work {
             document,
             key,
-            reply: None,
+            replies: vec![],
         });
         condvar.notify_one();
     }
@@ -446,22 +525,25 @@ fn sharpen(image: &mut image::RgbaImage, amount: u8) {
     let width = image.width() as usize;
     let height = image.height() as usize;
     let stride = width * 4;
-    let source = image.as_raw().clone();
+    let (mut above, mut row) = (image.as_raw()[..stride].to_vec(), vec![0; stride]);
     let output: &mut [u8] = image.as_mut();
     for y in 1..height - 1 {
+        row.copy_from_slice(&output[y * stride..(y + 1) * stride]);
         for x in 1..width - 1 {
-            let i = y * stride + x * 4;
+            let i = x * 4;
             for channel in 0..3 {
                 let i = i + channel;
-                let center = source[i] as i32;
+                let center = row[i] as i32;
                 let detail = center * 4
-                    - source[i - 4] as i32
-                    - source[i + 4] as i32
-                    - source[i - stride] as i32
-                    - source[i + stride] as i32;
-                output[i] = (center + detail * amount as i32 / 400).clamp(0, 255) as u8;
+                    - row[i - 4] as i32
+                    - row[i + 4] as i32
+                    - above[i] as i32
+                    - output[(y + 1) * stride + i] as i32;
+                output[y * stride + i] =
+                    (center + detail * amount as i32 / 400).clamp(0, 255) as u8;
             }
         }
+        std::mem::swap(&mut above, &mut row);
     }
 }
 

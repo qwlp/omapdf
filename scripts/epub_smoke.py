@@ -37,6 +37,11 @@ with tempfile.TemporaryDirectory(prefix='omapdf-context-') as temporary:
         wait_for(lambda:bool(document()['highlights']))
         assert 'Compilation' in document()['highlights'][0]['text']
         assert document()['page']>old_page
+        resized_id=state()['recent'][0]
+        remote('set_preference epub_serif 1')
+        wait_for(lambda:state()['recent'][0]!=resized_id)
+        wait_for(lambda:bool(document()['highlights']))
+        assert 'Compilation' in document()['highlights'][0]['text']
         assert state()['bookmarks'][-1]['location']['document']==state()['recent'][0]
         remote('layout_vertical;search Waypoints;close');time.sleep(.6)
         remote('add_bookmark epub-restored')

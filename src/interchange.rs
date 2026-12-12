@@ -85,25 +85,51 @@ pub fn checksum(path: &Path) -> Result<String> {
     );
     Ok(format!("{:x}", hash.finalize()))
 }
-fn page_origin(doc: &Document, page: usize) -> f64 {
-    doc.pages
-        .iter()
-        .take(page)
-        .map(|page| page.height as f64)
-        .sum()
+struct PageGeometry {
+    width: f32,
+    end: f64,
 }
-fn page_at(doc: &Document, y: f32) -> (usize, f32) {
-    let mut origin = 0.;
-    for (index, page) in doc.pages.iter().enumerate() {
-        let end = origin + page.height as f64;
-        if y as f64 <= end || index + 1 == doc.pages.len() {
-            return (index, (y as f64 - origin) as f32);
+struct Geometry {
+    id: String,
+    path: PathBuf,
+    pages: Vec<PageGeometry>,
+}
+impl Geometry {
+    fn new(doc: &Document) -> Self {
+        let mut end = 0.;
+        let pages = doc
+            .pages
+            .iter()
+            .map(|page| {
+                end += page.height as f64;
+                PageGeometry {
+                    width: page.width,
+                    end,
+                }
+            })
+            .collect();
+        Self {
+            id: doc.id.clone(),
+            path: doc.path.clone(),
+            pages,
         }
-        origin = end;
     }
-    (0, 0.)
 }
-fn location(doc: &Document, x: f32, y: f32, zoom: f32) -> Location {
+fn page_origin(doc: &Geometry, page: usize) -> f64 {
+    if page == 0 {
+        0.
+    } else {
+        doc.pages[page - 1].end
+    }
+}
+fn page_at(doc: &Geometry, y: f32) -> (usize, f32) {
+    let page = doc
+        .pages
+        .partition_point(|p| p.end < y as f64)
+        .min(doc.pages.len() - 1);
+    (page, (y as f64 - page_origin(doc, page)) as f32)
+}
+fn location(doc: &Geometry, x: f32, y: f32, zoom: f32) -> Location {
     let (page, y) = page_at(doc, y.max(0.));
     let width = doc.pages[page].width;
     Location {
@@ -114,7 +140,7 @@ fn location(doc: &Document, x: f32, y: f32, zoom: f32) -> Location {
         offset: [-x / width, -y / width],
     }
 }
-fn absolute(doc: &Document, location: &Location) -> Result<(f32, f32)> {
+fn absolute(doc: &Geometry, location: &Location) -> Result<(f32, f32)> {
     let page = doc
         .pages
         .get(location.page)
@@ -129,7 +155,7 @@ struct Resolver<'a> {
     known: &'a Library,
     base: PathBuf,
     options: EpubOptions,
-    hashes: BTreeMap<PathBuf, String>,
+    hashes: BTreeMap<PathBuf, (Revision, String)>,
     documents: BTreeMap<PathBuf, Arc<Document>>,
 }
 impl Resolver<'_> {
@@ -162,38 +188,40 @@ impl Resolver<'_> {
                 candidates.push(path);
             }
         }
-        if !expected.is_empty() {
-            for state in self.known.documents.values() {
-                if !candidates.contains(&state.path) {
-                    candidates.push(state.path.clone());
-                }
-            }
-        }
+        let fallback = self
+            .known
+            .documents
+            .values()
+            .filter(|_| !expected.is_empty())
+            .map(|state| &state.path);
+        let mut attempted = std::collections::HashSet::new();
         let mut failures = Vec::new();
-        for path in candidates {
+        for path in candidates.iter().chain(fallback) {
+            if !attempted.insert(path) {
+                continue;
+            }
             let attempt = (|| -> Result<Arc<Document>> {
                 let path = path.canonicalize()?;
+                let revision = Revision::read(&path)?;
                 if !expected.is_empty() {
-                    let hash = match self.hashes.get(&path) {
-                        Some(hash) => hash.clone(),
-                        None => {
-                            let hash = checksum(&path)?;
-                            self.hashes.insert(path.clone(), hash.clone());
-                            hash
-                        }
-                    };
-                    ensure!(hash == expected, "Checksum mismatch");
+                    if self
+                        .hashes
+                        .get(&path)
+                        .is_none_or(|(old, _)| *old != revision)
+                    {
+                        self.hashes
+                            .insert(path.clone(), (revision, checksum(&path)?));
+                    }
+                    ensure!(self.hashes[&path].1 == expected, "Checksum mismatch");
                 }
-                if let Some(doc) = self.documents.get(&path) {
+                if let Some(doc) = self.documents.get(&path)
+                    && doc.revision == revision
+                {
                     return Ok(doc.clone());
                 }
                 let doc = Arc::new(Document::open_preview(&path, self.options)?);
-                if !expected.is_empty() {
-                    ensure!(
-                        checksum(&path)? == expected,
-                        "Checksum changed while loading document"
-                    );
-                }
+                ensure!(doc.revision == revision, "Document changed while loading");
+                self.documents.clear();
                 self.documents.insert(path, doc.clone());
                 Ok(doc)
             })();
@@ -231,7 +259,7 @@ fn nearest_word(doc: &Document, page: usize, x: f32, y: f32) -> Result<usize> {
         .map(|(index, _)| index)
         .context("Highlight page has no extractable text")
 }
-fn legacy_meta(doc: &Document, kind: &str, record: &Value) -> Result<AnnotationMeta> {
+fn legacy_meta(doc: &Geometry, kind: &str, record: &Value) -> Result<AnnotationMeta> {
     let mut meta = AnnotationMeta::imported(&doc.id, record);
     if string(record, "uuid").is_empty() {
         // Older schemas have no UUID. Use the original annotation identity
@@ -259,19 +287,23 @@ fn legacy_meta(doc: &Document, kind: &str, record: &Value) -> Result<AnnotationM
     Ok(meta)
 }
 
-fn legacy_highlights(doc: &Document, record: &Value) -> Result<Vec<Highlight>> {
+fn legacy_highlights(native: &Document, doc: &Geometry, record: &Value) -> Result<Vec<Highlight>> {
     let begin_y = number(record, "selection_begin_y", 0.)?;
     let end_y = number(record, "selection_end_y", begin_y)?;
     let (begin_page, begin_y) = page_at(doc, begin_y);
     let (end_page, end_y) = page_at(doc, end_y);
+    native.ensure_pages_text(
+        begin_page.min(end_page)..begin_page.max(end_page) + 1,
+        &Default::default(),
+    )?;
     let begin = nearest_word(
-        doc,
+        native,
         begin_page,
         number(record, "selection_begin_x", 0.)? + doc.pages[begin_page].width / 2.,
         begin_y,
     )?;
     let end = nearest_word(
-        doc,
+        native,
         end_page,
         number(record, "selection_end_x", 0.)? + doc.pages[end_page].width / 2.,
         end_y,
@@ -288,8 +320,7 @@ fn legacy_highlights(doc: &Document, record: &Value) -> Result<Vec<Highlight>> {
     );
     let mut highlights = Vec::new();
     for page in first_page..=last_page {
-        doc.ensure_page_text(page)?;
-        let words = &doc.pages[page].words;
+        let words = &native.pages[page].words;
         if words.is_empty() {
             continue;
         }
@@ -354,7 +385,32 @@ pub fn import_legacy(
             "Document record {index} is not an object"
         );
         match resolver.load(record) {
-            Ok(doc) => {
+            Ok(native) => {
+                let doc = Arc::new(Geometry::new(&native));
+                report.library.touch(&doc.id, &doc.path);
+                match array(record, "highlights") {
+                    Ok(items) => {
+                        for (i, item) in items.iter().enumerate() {
+                            match legacy_highlights(&native, &doc, item) {
+                                Ok(fragments) => report
+                                    .library
+                                    .documents
+                                    .get_mut(&doc.id)
+                                    .unwrap()
+                                    .highlights
+                                    .extend(fragments),
+                                Err(error) => report.issues.push(format!(
+                                    "Highlight {} in {}: {error:#}",
+                                    i + 1,
+                                    doc.path.display()
+                                )),
+                            }
+                        }
+                    }
+                    Err(error) => report
+                        .issues
+                        .push(format!("Highlight list {}: {error:#}", doc.path.display())),
+                }
                 for key in [
                     string(record, "checksum"),
                     string(record, "legacy_key"),
@@ -365,7 +421,6 @@ pub fn import_legacy(
                     }
                 }
                 documents.insert(format!("record:{index}"), doc.clone());
-                report.library.touch(&doc.id, &doc.path);
             }
             Err(error) => report
                 .issues
@@ -399,7 +454,6 @@ pub fn import_legacy(
         for (key, label) in [
             ("bookmarks", "Bookmark"),
             ("marks", "Mark"),
-            ("highlights", "Highlight"),
             ("portals", "Portal"),
         ] {
             let annotations = match array(record, key) {
@@ -443,13 +497,6 @@ pub fn import_legacy(
                                 state.mark_metadata.insert(symbol, meta);
                             }
                         }
-                        "highlights" => report
-                            .library
-                            .documents
-                            .get_mut(&doc.id)
-                            .unwrap()
-                            .highlights
-                            .extend(legacy_highlights(doc, annotation)?),
                         "portals" => {
                             let destination = if annotation.get("same").and_then(Value::as_bool)
                                 == Some(true)
@@ -562,7 +609,7 @@ pub fn validate(library: &Library) -> Result<()> {
             validate_location(&portal.destination)?;
         }
     }
-    for (id, meta) in &library.deleted_annotations {
+    for (id, meta) in library.deleted_annotations.iter() {
         ensure!(
             !id.is_empty() && meta.uuid == *id,
             "Invalid annotation deletion identity"
@@ -580,14 +627,16 @@ pub fn validate(library: &Library) -> Result<()> {
 /// Resolve retained original records after missing/moved documents become available.
 pub fn retry(known: &Library, options: EpubOptions) -> Result<Report> {
     let mut result = Report::default();
-    for source in &known.source_imports {
+    for source in known.retained_sources() {
+        let source = source?;
         let base = source
             .get("omapdf_import_base")
             .and_then(Value::as_str)
             .map(Path::new)
             .unwrap_or(Path::new("."));
-        match import_legacy(source, base, known, options) {
-            Ok(report) => {
+        match import_legacy(&source, base, known, options) {
+            Ok(mut report) => {
+                report.library.source_imports.clear();
                 merge(&mut result.library, report.library)?;
                 result.issues.extend(report.issues);
             }
@@ -648,6 +697,11 @@ pub fn read(path: &Path, known: &Library, options: EpubOptions) -> Result<Report
         let mut library: Library = serde_json::from_value(native.clone())?;
         library.normalize_ids();
         validate(&library)?;
+        library.expand_deletions();
+        if !library.source_archives.is_empty() {
+            library.archive_sources(path)?;
+            library.restore_sources()?;
+        }
         return Ok(Report {
             library,
             issues: Vec::new(),
@@ -664,10 +718,16 @@ pub fn read(path: &Path, known: &Library, options: EpubOptions) -> Result<Report
 /// Add annotations by stable identity, updating newer imported revisions without
 /// deleting local entries absent from a snapshot. Importing positions is explicit.
 pub fn merge(library: &mut Library, mut incoming: Library) -> Result<Counts> {
+    if incoming.archive_directory.is_some()
+        && library.archive_directory.is_some()
+        && incoming.archive_directory != library.archive_directory
+    {
+        incoming.restore_sources()?;
+    }
     incoming.normalize_ids();
     library.normalize_ids();
     validate(&incoming)?;
-    for (id, meta) in &incoming.deleted_annotations {
+    for (id, meta) in incoming.deleted_annotations.iter() {
         if library
             .deleted_annotations
             .get(id)
@@ -688,12 +748,17 @@ pub fn merge(library: &mut Library, mut incoming: Library) -> Result<Counts> {
     ) -> (usize, usize) {
         let mut added = 0;
         let mut updated = 0;
+        let mut positions = std::collections::HashMap::new();
+        for (i, item) in target.iter().enumerate() {
+            for id in crate::state::ids(identity(item)) {
+                positions.entry(id.to_owned()).or_insert(i);
+            }
+        }
         for mut item in incoming {
             let meta = identity(&item).clone();
-            if let Some(existing) = target
-                .iter_mut()
-                .find(|existing| identity(existing).same_identity(&meta))
+            if let Some(index) = crate::state::ids(&meta).find_map(|id| positions.get(id).copied())
             {
+                let existing = &mut target[index];
                 let old = identity(existing).clone();
                 if item != *existing
                     && (meta.newer_than(&old)
@@ -724,7 +789,13 @@ pub fn merge(library: &mut Library, mut incoming: Library) -> Result<Counts> {
                         updated += 1;
                     }
                 }
-            } else if !target.contains(&item) {
+                for id in crate::state::ids(identity(existing)) {
+                    positions.entry(id.to_owned()).or_insert(index);
+                }
+            } else {
+                for id in crate::state::ids(&meta) {
+                    positions.insert(id.to_owned(), target.len());
+                }
                 target.push(item);
                 added += 1;
             }
@@ -832,6 +903,15 @@ pub fn merge(library: &mut Library, mut incoming: Library) -> Result<Counts> {
         library.recent.retain(|existing| *existing != id);
         library.recent.insert(0, id);
     }
+    library.recent.truncate(256);
+    if incoming.archive_directory.is_some()
+        && incoming.archive_directory == library.archive_directory
+    {
+        library.source_archives.extend(incoming.source_archives);
+    } else if incoming.archive_directory.is_some() && library.archive_directory.is_none() {
+        library.archive_directory = incoming.archive_directory;
+        library.source_archives = incoming.source_archives;
+    }
     for source in incoming.source_imports {
         if !library.source_imports.contains(&source) {
             library.source_imports.push(source);
@@ -855,18 +935,19 @@ fn add_meta(mut value: Value, meta: &AnnotationMeta) -> Value {
 pub fn export_value(library: &Library, options: EpubOptions) -> Result<(Value, Vec<String>)> {
     validate(library)?;
     let mut library = library.clone();
+    library.restore_sources()?;
     library.normalize_ids();
     let mut docs = BTreeMap::new();
     let mut hashes = BTreeMap::new();
     let mut issues = Vec::new();
     for (id, state) in &library.documents {
-        let result = (|| -> Result<(Arc<Document>, String)> {
+        let result = (|| -> Result<(Geometry, String)> {
             let doc = Arc::new(Document::open_preview(&state.path, options)?);
             ensure!(
                 doc.id == *id,
                 "Saved document revision/layout no longer matches the file"
             );
-            Ok((doc, checksum(&state.path)?))
+            Ok((Geometry::new(&doc), checksum(&state.path)?))
         })();
         match result {
             Ok((doc, hash)) => {
@@ -1059,7 +1140,12 @@ pub fn write(
         backup.keep()?;
     }
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, &value)?;
+    {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(&mut temporary);
+        serde_json::to_writer_pretty(&mut writer, &value)?;
+        writer.flush()?;
+    }
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(issues)

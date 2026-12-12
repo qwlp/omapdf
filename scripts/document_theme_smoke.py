@@ -47,8 +47,8 @@ with tempfile.TemporaryDirectory(prefix='omapdf-theme-') as temporary:
             if index==0:
                 remote('set_preference document_theme 0;settings');time.sleep(.4)
                 rounded=capture();width,height=rounded.size
-                card_width=min(width-48,720);card_height=min(height-120,640)
-                left=int((width-card_width)/2);top=int(30+(height-30-card_height)/2)
+                card_width=min(width-48,720);card_height=min(height-32-120,640)
+                left=int((width-card_width)/2);top=int(32+(height-32-card_height)/2)
                 corner=rounded.getpixel((left+2,top+2))
                 remote('set_preference rounded_corners 0');time.sleep(.3);square=capture().getpixel((left+2,top+2))
                 assert sum(abs(corner[i]-square[i]) for i in range(3))>20, f'rounded corner was overwritten by a square child: {corner=} {square=}'

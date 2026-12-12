@@ -71,14 +71,11 @@ pub(crate) fn document_ids(
             let parent = path.parent().unwrap();
             std::fs::create_dir_all(parent)?;
             let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(
-                &mut staging,
-                &Fingerprint {
-                    revision,
-                    content: content.clone(),
-                    reflow: reflow.clone(),
-                },
-            )?;
+            staging.write_all(&serde_json::to_vec(&Fingerprint {
+                revision,
+                content: content.clone(),
+                reflow: reflow.clone(),
+            })?)?;
             staging.flush()?;
             staging.persist(path)?;
             Ok(())

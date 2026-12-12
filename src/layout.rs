@@ -74,11 +74,12 @@ impl PageLayout {
             return layout;
         }
         let current = current.min(pages.len() - 1);
-        let indices: Box<dyn Iterator<Item = usize>> = match mode {
-            LayoutMode::Single => Box::new(std::iter::once(current)),
-            LayoutMode::Spread => Box::new(current / 2 * 2..(current / 2 * 2 + 2).min(pages.len())),
-            _ => Box::new(0..pages.len()),
+        let indices = match mode {
+            LayoutMode::Single => current..current + 1,
+            LayoutMode::Spread => current / 2 * 2..(current / 2 * 2 + 2).min(pages.len()),
+            _ => 0..pages.len(),
         };
+        layout.pages.reserve_exact(indices.len());
         let strip_height = width * pages[0].height / pages[0].width;
         for index in indices {
             let page = &pages[index];
@@ -123,46 +124,39 @@ impl PageLayout {
             .map(|p| [p.x, p.y])
             .unwrap_or_default()
     }
-    pub fn visible(&self, x: f32, y: f32, width: f32, height: f32) -> Vec<PageBox> {
+    pub fn visible(&self, x: f32, y: f32, width: f32, height: f32) -> &[PageBox] {
         let margin = if self.mode == LayoutMode::Horizontal {
             width * 0.5
         } else {
             height * 0.5
         };
-        match self.mode {
-            LayoutMode::Vertical => {
-                let min_y = y - margin;
-                let max_y = y + height + margin;
-                let start = self.pages.partition_point(|p| p.y + p.height < min_y);
-                self.pages[start..]
-                    .iter()
-                    .copied()
-                    .take_while(|p| p.y <= max_y)
-                    .filter(|p| p.x + p.width >= x - margin && p.x <= x + width + margin)
-                    .collect()
-            }
-            LayoutMode::Horizontal => {
-                let min_x = x - margin;
-                let max_x = x + width + margin;
-                let start = self.pages.partition_point(|p| p.x + p.width < min_x);
-                self.pages[start..]
-                    .iter()
-                    .copied()
-                    .take_while(|p| p.x <= max_x)
-                    .filter(|p| p.y + p.height >= y - margin && p.y <= y + height + margin)
-                    .collect()
-            }
-            LayoutMode::Single | LayoutMode::Spread => self
-                .pages
-                .iter()
-                .copied()
-                .filter(|p| {
-                    p.x + p.width >= x - margin
-                        && p.x <= x + width + margin
-                        && p.y + p.height >= y - margin
-                        && p.y <= y + height + margin
-                })
-                .collect(),
+        let pages = &self.pages;
+        let (start, end) = match self.mode {
+            LayoutMode::Vertical => (
+                pages.partition_point(|p| p.y + p.height < y - margin),
+                pages.partition_point(|p| p.y <= y + height + margin),
+            ),
+            _ => (
+                pages.partition_point(|p| p.x + p.width < x - margin),
+                pages.partition_point(|p| p.x <= x + width + margin),
+            ),
+        };
+        let slice = &pages[start..end.max(start)];
+        // Both axes are monotone except spread page heights. A spread has at most two pages.
+        let intersects = |p: &PageBox| {
+            p.x + p.width >= x - margin
+                && p.x <= x + width + margin
+                && p.y + p.height >= y - margin
+                && p.y <= y + height + margin
+        };
+        if self.mode == LayoutMode::Spread {
+            let start = slice.iter().position(intersects).unwrap_or(slice.len());
+            let end = slice.iter().rposition(intersects).map_or(start, |i| i + 1);
+            &slice[start..end]
+        } else if slice.first().is_some_and(intersects) {
+            slice
+        } else {
+            &[]
         }
     }
     pub fn page_at(&self, position: f32) -> Option<usize> {

@@ -52,6 +52,7 @@ enum Panel {
 }
 
 struct PageJump {
+    timeout: Option<Task<()>>,
     image: Arc<RenderImage>,
     bounds: Bounds<Pixels>,
     fade: Transition,
@@ -105,7 +106,7 @@ fn menu_keystroke(
 pub struct Reader {
     focus: FocusHandle,
     window: AnyWindowHandle,
-    config: Config,
+    pub(crate) config: Config,
     appearance: Appearance,
     prepared: Option<PreparedOpen>,
     editing_setting: Option<String>,
@@ -124,8 +125,7 @@ pub struct Reader {
     loading_path: Option<PathBuf>,
     fit_height: bool,
     dark: bool,
-    library: Library,
-    library_baseline: Library,
+    library: crate::persistence::LibraryHandle,
     library_path: PathBuf,
     document: Option<Arc<Document>>,
     page: usize,
@@ -165,8 +165,9 @@ pub struct Reader {
     index_task: Option<Task<()>>,
     index_cancel: Arc<std::sync::atomic::AtomicBool>,
     search_jump_pending: bool,
-    geometry: Option<PageLayout>,
-    layout_cache: Option<(String, LayoutMode, usize, u32, u32, PageLayout)>,
+    overlays: std::cell::RefCell<omapdf::highlight::OverlayCache>,
+    geometry: Option<Arc<PageLayout>>,
+    layout_cache: Option<(String, LayoutMode, usize, u32, u32, Arc<PageLayout>)>,
     last_window_title: String,
     saved_viewport_hint: Option<(u32, u32)>,
     layout_menu: bool,
@@ -207,6 +208,7 @@ pub struct Reader {
     search_committed: bool,
     search_error: Option<String>,
     search_generation: u64,
+    search_cancel: Arc<std::sync::atomic::AtomicBool>,
     search_task: Option<Task<()>>,
     search_scroll: UniformListScrollHandle,
     highlight_type: char,
@@ -236,7 +238,7 @@ pub struct Reader {
 }
 
 pub struct Startup {
-    pub library: Library,
+    pub library: crate::persistence::LibraryHandle,
     pub library_path: PathBuf,
     pub config: Config,
     pub rasterizer: Arc<Rasterizer>,
@@ -395,7 +397,8 @@ impl PreparedOpen {
     }
 }
 
-static LIBRARY_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub struct TabChanged;
+impl EventEmitter<TabChanged> for Reader {}
 
 impl Reader {
     pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -447,7 +450,7 @@ impl Reader {
             loading: false,
             loading_path: None,
             fit_height: false,
-            library_baseline: library.clone(),
+
             library,
             library_path,
             document: None,
@@ -488,6 +491,7 @@ impl Reader {
             index_task: None,
             index_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             search_jump_pending: false,
+            overlays: Default::default(),
             geometry: None,
             layout_cache: None,
             last_window_title: String::new(),
@@ -531,6 +535,7 @@ impl Reader {
             search_error: None,
             search_generation: 0,
             search_task: None,
+            search_cancel: Default::default(),
             search_scroll: UniformListScrollHandle::new(),
             highlight_type: 'a',
             show_highlights: config_highlights,
@@ -597,7 +602,8 @@ impl Reader {
         let reader_window = window.window_handle();
         let initial_config_stamp = reader.config.directory.as_deref().map(Config::stamp);
         cx.spawn(async move |this, cx| {
-            let mut tick = 0u32;
+            let mut fast = false;
+            let mut tick = 0;
             let mut config_stamp = initial_config_stamp;
             let mut pending_config: Option<Config> = None;
             let mut config_error: Option<String> = None;
@@ -607,7 +613,10 @@ impl Reader {
             )> = None;
             let mut last_reload_attempt: Option<std::time::Instant> = None;
             loop {
-                executor.timer(std::time::Duration::from_millis(100)).await;
+                let delay = if fast { 100 } else { 500 };
+                executor
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
                 let Ok(Ok(())) = reader_window.update(cx, |_, window, cx| {
                     this.update(cx, |this, cx| {
                         if this
@@ -622,11 +631,20 @@ impl Reader {
                             && this.zoom_transition.is_none()
                         {
                             this.scroll_save_pending = false;
-                            this.persist_async(cx);
+                            this.persist();
                         }
                         // Dispatch independently of paint: hidden Wayland windows may not
                         // receive frames, but settings and IPC commands must still execute.
                         this.run_startup_commands(window, cx);
+                        let error = this.library.error.lock().take();
+                        if let Some(error) = error {
+                            this.set_status(error);
+                            cx.notify();
+                        }
+                        fast = this.search_busy
+                            || this.scroll_save_pending
+                            || this.status_since.is_some()
+                            || !this.startup_commands.is_empty();
                         if this.search_busy {
                             cx.notify();
                         }
@@ -634,10 +652,11 @@ impl Reader {
                 }) else {
                     break;
                 };
-                tick = tick.wrapping_add(1);
-                if !tick.is_multiple_of(5) {
+                tick += delay;
+                if tick < 500 {
                     continue;
                 }
+                tick = 0;
                 let Ok((appearance, directory)) = this.update(cx, |this, _| {
                     (this.appearance.clone(), this.config.directory.clone())
                 }) else {
@@ -692,6 +711,7 @@ impl Reader {
                             || this.appearance.foreground != appearance.foreground
                             || this.appearance.accent != appearance.accent;
                         this.appearance = appearance;
+                        cx.emit(TabChanged);
                         if this.config.document_theme && palette_changed {
                             this.rasterizer.set_palette(Some(DocumentTheme::new(
                                 this.appearance.background,
@@ -802,78 +822,22 @@ impl Reader {
             self.execute(&command, window, cx);
             ran = true;
         }
-        if ran && self.startup_commands.is_empty() && self.library != self.library_baseline {
-            self.persist_async(cx);
+        if ran && self.startup_commands.is_empty() {
+            self.persist();
         }
     }
 
-    fn persist(&mut self) -> bool {
-        self.library.normalize_ids();
+    fn persist(&mut self) {
         let offset = self.local_offset();
         if let Some(doc) = &self.document {
-            let state = self.library.documents.entry(doc.id.clone()).or_default();
+            let mut library = self.library.position_update();
+            let state = library.documents.entry(doc.id.clone()).or_default();
             state.page = self.page;
             state.zoom = self.zoom;
             state.fit = self.fit;
             state.offset = offset;
         }
-        let _io = LIBRARY_IO_LOCK.lock();
-        if let Ok(latest) = Library::load(&self.library_path) {
-            self.library =
-                omapdf::state::merge_library(&self.library_baseline, &self.library, latest);
-        }
-        self.library.prune_deleted();
-        match self.library.save(&self.library_path) {
-            Ok(()) => {
-                self.library_baseline = self.library.clone();
-                true
-            }
-            Err(error) => {
-                self.set_status(format!("Cannot save library: {error:#}"));
-                false
-            }
-        }
-    }
-
-    fn persist_async(&mut self, cx: &mut Context<Self>) {
-        self.library.normalize_ids();
-        let offset = self.local_offset();
-        if let Some(doc) = &self.document {
-            let state = self.library.documents.entry(doc.id.clone()).or_default();
-            state.page = self.page;
-            state.zoom = self.zoom;
-            state.fit = self.fit;
-            state.offset = offset;
-        }
-        if self.library == self.library_baseline && self.library_path.exists() {
-            return;
-        }
-        let baseline = self.library_baseline.clone();
-        let edited = self.library.clone();
-        let path = self.library_path.clone();
-        let task = cx.background_executor().spawn(async move {
-            let _io = LIBRARY_IO_LOCK.lock();
-            let mut merged = match Library::load(&path) {
-                Ok(latest) => omapdf::state::merge_library(&baseline, &edited, latest),
-                Err(_) => edited,
-            };
-            merged.prune_deleted();
-            merged.save(&path)?;
-            Ok::<Library, anyhow::Error>(merged)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(saved) => {
-                    this.library_baseline = saved;
-                }
-                Err(error) => {
-                    this.set_status(format!("Cannot save library: {error:#}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.library.save(self.library_path.clone());
     }
 
     fn location(&self) -> Option<Location> {
@@ -908,8 +872,8 @@ impl Reader {
             self.prompt = None;
             self.input = TextBuffer::default();
         }
-        if self.document.is_some() || self.library != self.library_baseline {
-            self.persist_async(cx);
+        if self.document.is_some() {
+            self.persist();
         }
         self.close_visual_mark();
         self.close_preview();
@@ -918,11 +882,14 @@ impl Reader {
         self.pinch_zoom = None;
         self.zoom_transition = None;
         self.search_generation += 1;
+        self.search_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.search_task = None;
         self.search_busy = false;
         self.search_error = None;
         self.loading = true;
         self.loading_path = Some(path.clone());
+        cx.emit(TabChanged);
         self.context_menu = None;
         self.zoom_anchor = None;
         self.page_bounds.clear();
@@ -1067,16 +1034,18 @@ impl Reader {
     ) {
         self.loading = false;
         self.loading_path = None;
+        cx.emit(TabChanged);
         match result {
             Ok(doc) => {
                 if record && let Some(location) = self.location() {
                     self.history.push(location);
                 }
+                let mut library = self.library.write();
                 if let Some(previous) = &self.document
                     && previous.path == doc.path
                     && previous.id != doc.id
                 {
-                    if let Some(mut state) = self.library.documents.get(&previous.id).cloned() {
+                    if let Some(mut state) = library.documents.get(&previous.id).cloned() {
                         let reflow = previous.reflowable && doc.reflowable;
                         if reflow {
                             let at = Location {
@@ -1139,9 +1108,9 @@ impl Reader {
                                 }
                             }
                         }
-                        self.library.documents.insert(doc.id.clone(), state);
+                        library.documents.insert(doc.id.clone(), state);
                     }
-                    for mark in self.library.global_marks.values_mut() {
+                    for mark in library.global_marks.values_mut() {
                         if mark.document == previous.id {
                             if previous.reflowable && doc.reflowable {
                                 *mark = doc.remap_location(previous, mark);
@@ -1150,7 +1119,7 @@ impl Reader {
                             }
                         }
                     }
-                    for bookmark in &mut self.library.bookmarks {
+                    for bookmark in &mut library.bookmarks {
                         if bookmark.location.document == previous.id {
                             if previous.reflowable && doc.reflowable {
                                 bookmark.location =
@@ -1160,7 +1129,7 @@ impl Reader {
                             }
                         }
                     }
-                    for state in self.library.documents.values_mut() {
+                    for state in library.documents.values_mut() {
                         for portal in &mut state.portals {
                             if portal.destination.document == previous.id {
                                 if previous.reflowable && doc.reflowable {
@@ -1174,10 +1143,10 @@ impl Reader {
                             }
                         }
                     }
-                    self.library.recent.retain(|id| id != &previous.id);
+                    library.recent.retain(|id| id != &previous.id);
                 }
-                self.library.touch(&doc.id, &doc.path);
-                let saved = &self.library.documents[&doc.id];
+                library.touch(&doc.id, &doc.path);
+                let saved = &library.documents[&doc.id];
                 self.page = page
                     .unwrap_or(if self.config.restore_position {
                         saved.page
@@ -1200,6 +1169,7 @@ impl Reader {
                 } else {
                     Some([0., 0.])
                 };
+                drop(library);
                 if let Some(location) = restore {
                     let location = self
                         .document
@@ -1213,7 +1183,9 @@ impl Reader {
                     self.pending_offset = Some(location.offset);
                 }
                 self.collapsed_headings = omapdf::outline::collapsed_branches(&doc.outline);
-                self.document = Some(doc);
+                if let Some(previous) = self.document.replace(doc) {
+                    self.rasterizer.release_document(&previous.id);
+                }
                 self.prepare_text_index(cx);
                 self.selection = None;
                 self.matches.clear();
@@ -1228,7 +1200,7 @@ impl Reader {
                 self.selection_end_page = None;
                 self.set_status("Ready".into());
                 if self.startup_commands.is_empty() {
-                    self.persist_async(cx);
+                    self.persist();
                 }
             }
             Err(error) => {
@@ -1305,6 +1277,13 @@ impl Reader {
             .unwrap_or_else(|| "New document".into())
     }
 
+    pub fn hide_tab(&mut self) {
+        self.image = None;
+        self.raster_tasks.clear();
+        self.raster_images.clear();
+        self.page_jump = None;
+        self.overlays.get_mut().clear_transient();
+    }
     pub fn focus_tab(&self, window: &mut Window) {
         self.focus.focus(window);
     }
@@ -1482,9 +1461,12 @@ impl Reader {
             if debounce {
                 executor.timer(std::time::Duration::from_millis(24)).await;
             }
+            let owner = Arc::new(());
+            let weak = Arc::downgrade(&owner);
             let result = executor
-                .spawn(async move { rasterizer.render(doc, page, width, dark) })
+                .spawn(async move { rasterizer.render_while(doc, page, width, dark, weak) })
                 .await;
+            drop(owner);
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation
                     || this
@@ -1532,6 +1514,7 @@ impl Reader {
             self.page_bounds.get(&self.page),
         ) {
             self.page_jump = Some(PageJump {
+                timeout: None,
                 image: image.clone(),
                 bounds: *bounds,
                 fade: Transition::default(),
@@ -1579,7 +1562,7 @@ impl Reader {
         self.selection_end_page = None;
         self.pending_offset = Some([0., 0.]);
         self.scroll.set_offset(point(px(0.), px(0.)));
-        self.persist_async(cx);
+        self.persist();
         if self.helper.is_some()
             && let Some(location) = self.nearest_portal()
         {
@@ -2309,8 +2292,7 @@ impl Reader {
         {
             self.goto(location.page, false, cx);
             self.pending_offset = Some(location.offset);
-        } else if let Some(state) = self.library.documents.get(&location.document) {
-            let path = state.path.clone();
+        } else if let Some(path) = self.library.document_path(&location.document) {
             self.suppress_open_history = true;
             self.restore_target = Some(location.clone());
             self.open(path, Some(location.page), cx);
@@ -2352,7 +2334,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.search_busy = false;
-        let jump = jump || std::mem::take(&mut self.search_jump_pending);
+        let jump = std::mem::take(&mut self.search_jump_pending) || jump;
         self.search_error = None;
         match result {
             Ok(matches) => {
@@ -2380,20 +2362,6 @@ impl Reader {
         cx.notify();
     }
     fn search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.search_task = None;
-        self.search_generation += 1;
-        if self
-            .document
-            .as_ref()
-            .is_some_and(|doc| doc.indexed_pages() < doc.pages.len())
-        {
-            self.panel = Some(Panel::Search);
-            self.input = TextBuffer::default();
-            self.input.replace(None, &query, false);
-            self.live_search(cx);
-            self.search_jump_pending = true;
-            return;
-        }
         self.query = query;
         if self.prompt == Some(Prompt::Search) {
             self.input = TextBuffer::default();
@@ -2401,20 +2369,17 @@ impl Reader {
         }
         self.panel = Some(Panel::Search);
         self.panel_filter.clear();
-        let result = self
-            .document
-            .as_ref()
-            .map(|doc| omapdf::search::find(doc, &self.query, self.search_options()))
-            .unwrap_or_else(|| Ok(vec![]));
-        self.search_committed = true;
-        self.apply_search(result, true, cx);
+        self.start_search(true, cx);
     }
     fn live_search(&mut self, cx: &mut Context<Self>) {
+        self.query = self.input.text.clone();
+        self.start_search(false, cx);
+    }
+    fn start_search(&mut self, committed: bool, cx: &mut Context<Self>) {
         let Some(document) = self.document.clone() else {
             return;
         };
-        let query = self.input.text.clone();
-        self.query = query.clone();
+        let query = self.query.clone();
         self.region_selection = None;
         self.selection = None;
         self.search_committed = false;
@@ -2424,6 +2389,8 @@ impl Reader {
         self.matches.clear();
         self.search_error = None;
         self.search_busy = !query.trim().is_empty();
+        self.search_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.search_task = None;
         if !self.search_busy {
             cx.notify();
@@ -2431,14 +2398,20 @@ impl Reader {
         }
         let options = self.search_options();
         let executor = cx.background_executor().clone();
+        self.search_cancel = Default::default();
+        let cancel = self.search_cancel.clone();
         self.search_task = Some(cx.spawn(async move |this, cx| {
-            executor.timer(std::time::Duration::from_millis(120)).await;
+            if !committed {
+                executor.timer(std::time::Duration::from_millis(120)).await;
+            }
             let result = executor
-                .spawn(async move { omapdf::search::find(&document, &query, options) })
+                .spawn(
+                    async move { omapdf::search::find_until(&document, &query, options, &cancel) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if generation == this.search_generation {
-                    this.apply_search(result, false, cx);
+                    this.apply_search(result, committed, cx);
                 }
             });
         }));
@@ -2506,6 +2479,8 @@ impl Reader {
         self.pinch_zoom = None;
         self.zoom_transition = None;
         self.search_generation += 1;
+        self.search_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.search_task = None;
         self.search_busy = false;
         self.search_jump_pending = false;
@@ -2594,41 +2569,28 @@ impl Reader {
                             color: (color & 0xffffff00) | (color & 255).min(85),
                         });
                     };
+                    let overlays = self.overlays.get_mut();
                     if self.show_highlights {
-                        for highlight in &self.library.documents[&doc.id].highlights {
-                            if highlight.page == slice.page {
-                                for rect in omapdf::highlight::line_boxes(&highlight.rects) {
-                                    paint(
-                                        omapdf::highlight::decoration(highlight.kind, rect),
-                                        self.config.highlight_colors[(highlight
-                                            .kind
-                                            .to_ascii_lowercase()
-                                            as usize)
-                                            .saturating_sub('a' as usize)
-                                            % 26],
-                                    );
-                                }
-                            }
+                        for &(kind, rect) in overlays.saved(slice.page) {
+                            paint(
+                                rect,
+                                self.config.highlight_colors[(kind.to_ascii_lowercase() as usize)
+                                    .saturating_sub('a' as usize)
+                                    % 26],
+                            );
                         }
                     }
-                    let words = &doc.pages[slice.page].words;
-                    let matched = self
-                        .matches
-                        .iter()
-                        .filter(|(page, _, _)| *page == slice.page)
-                        .flat_map(|(_, a, b)| words.get(*a..*b).unwrap_or(&[]))
-                        .filter(|word| {
-                            !self.show_highlights
-                                || !self.library.documents[&doc.id].highlights.iter().any(
-                                    |highlight| {
-                                        highlight.page == slice.page
-                                            && highlight.rects.contains(&word.rect)
-                                    },
-                                )
-                        })
-                        .map(|word| word.rect)
-                        .collect::<Vec<_>>();
-                    for rect in omapdf::highlight::line_boxes(&matched) {
+                    let start = self.matches.partition_point(|m| m.0 < slice.page);
+                    let end = self.matches.partition_point(|m| m.0 <= slice.page);
+                    let (_, matched) = overlays.transient(
+                        slice.page,
+                        &doc.pages[slice.page].words,
+                        None,
+                        &self.matches[start..end],
+                        self.search_generation,
+                        self.show_highlights,
+                    );
+                    for &rect in matched {
                         paint(rect, self.config.search_color);
                     }
                 }
@@ -2662,15 +2624,7 @@ impl Reader {
             self.region_selection = None;
             return;
         };
-        let renderer = Rasterizer::new();
-        renderer.set_palette(self.config.document_theme.then_some(DocumentTheme::new(
-            self.appearance.background,
-            self.appearance.foreground,
-            self.appearance.accent,
-        )));
-        renderer.set_contrast(self.config.dark_contrast);
-        renderer.set_quality(self.config.render_scale);
-        renderer.set_sharpness(self.config.render_sharpness);
+        let renderer = self.rasterizer.clone();
         let dark = self.dark;
         let generation = self.open_generation;
         self.annotation_busy += 1;
@@ -2766,14 +2720,14 @@ impl Reader {
                         if let Some(kind) = kind {
                             this.highlight_type = kind;
                             this.library
+                                .write()
                                 .documents
                                 .get_mut(&id)
                                 .unwrap()
                                 .highlights
                                 .extend(omapdf::selection::highlights(fragments, kind));
-                            if this.persist() {
-                                this.set_status("Highlight saved".into());
-                            }
+                            this.persist();
+                            this.set_status("Highlight added".into());
                         } else {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 omapdf::selection::text(&fragments),
@@ -2808,10 +2762,9 @@ impl Reader {
         let Some(current) = self.document.clone() else {
             return;
         };
-        let Some(state) = self.library.documents.get(&location.document) else {
+        let Some(target_path) = self.library.document_path(&location.document) else {
             return;
         };
-        let target_path = state.path.clone();
         let source_id = current.id.clone();
         let rasterizer = self.rasterizer.clone();
         let dark = self.dark;
@@ -2870,13 +2823,14 @@ impl Reader {
         omapdf::state::nearest_portal_index(
             doc,
             &self.location()?,
-            &self.library.documents.get(&doc.id)?.portals,
+            &self.library.read().documents.get(&doc.id)?.portals,
         )
     }
     fn nearest_portal(&self) -> Option<Location> {
         let index = self.nearest_portal_index()?;
         Some(
             self.library
+                .read()
                 .documents
                 .get(&self.document.as_ref()?.id)?
                 .portals[index]
@@ -2987,6 +2941,7 @@ impl Reader {
         let doc = self.document.as_ref()?;
         let fragments = self.text_span()?.cached(doc)?;
         self.library
+            .read()
             .documents
             .get(&doc.id)?
             .highlights
@@ -3015,9 +2970,11 @@ impl Reader {
         };
         let Some(highlight) = self
             .library
+            .read()
             .documents
             .get(&doc.id)
             .and_then(|state| state.highlights.get(index))
+            .cloned()
         else {
             return;
         };
@@ -3033,10 +2990,11 @@ impl Reader {
             .editing_highlight
             .clone()
             .filter(|(id, _)| self.document.as_ref().is_some_and(|doc| doc.id == *id));
-        if target
-            .as_ref()
-            .is_some_and(|(id, original)| self.library.set_highlight_note(id, &original.meta, note))
-        {
+        if target.as_ref().is_some_and(|(id, original)| {
+            self.library
+                .write()
+                .set_highlight_note(id, &original.meta, note)
+        }) {
             self.editing_highlight = None;
             self.persist();
             self.set_status("Highlight note saved".into());
@@ -3136,33 +3094,35 @@ impl Reader {
         self.persist();
         self.annotation_busy += 1;
         self.set_status("Reading library import…".into());
-        let known = self.library.clone();
+        let known = self.library.snapshot();
+        let active_path = self.library_path.clone();
         let options = self.config.epub;
         let task = cx.background_executor().spawn(async move {
-            match paths {
+            let mut report = match paths {
                 Some(paths) => omapdf::interchange::read_paths(&paths, &known, options),
                 None => omapdf::interchange::retry(&known, options),
-            }
+            }?;
+            report.library.archive_sources(&active_path)?;
+            let backup = known.backup(&active_path)?;
+            Ok::<_, anyhow::Error>((report, backup))
         });
         cx.spawn(async move |this,cx| {
             let result=task.await;
             let _=this.update(cx,|this,cx| {
                 this.annotation_busy=this.annotation_busy.saturating_sub(1);
-                let result=result.and_then(|report| {
-                    this.persist();
-                    let backup=this.library.backup(&this.library_path)?;
+                let result=result.and_then(|(report,backup)| {
                     let processed=report.library.documents.len();
                     let active=this.document.as_ref().and_then(|doc| report.library.documents.get(&doc.id).map(|state| Location {
                         document:doc.id.clone(),page:state.page,zoom:state.zoom,fit:state.fit,offset:state.offset,
                     }));
-                    let counts=omapdf::interchange::merge(&mut this.library,report.library)?;
+                    let counts=omapdf::interchange::merge(&mut this.library.write(),report.library)?;
                     if let Some(at)=active {this.restore(at,cx);}
-                    if let Some(doc)=&this.document {this.library.touch(&doc.id,&doc.path);}
+                    if let Some(doc)=&this.document {this.library.write().touch(&doc.id,&doc.path);}
                     let summary=format!("Merged {processed} documents: {} new bookmarks, {} highlights, {} portals, {} marks; {} updated, {} issues",
                         counts.bookmarks,counts.highlights,counts.portals,counts.marks,counts.updated,report.issues.len());
                     this.import_issues=vec![summary.clone(),format!("Previous library backup: {}",backup.display())];
                     this.import_issues.extend(report.issues);
-                    if this.persist() {this.set_status(format!("{summary}. Use import_report for details"));}
+                    this.persist();this.set_status(format!("{summary}. Use import_report for details"));
                     Ok(())
                 });
                 if let Err(error)=result {this.import_issues=vec![format!("Library import: {error:#}")];this.set_status(this.import_issues[0].clone());}
@@ -3175,7 +3135,7 @@ impl Reader {
     fn export_library(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.persist();
         self.annotation_busy += 1;
-        let library = self.library.clone();
+        let library = self.library.snapshot();
         let options = self.config.epub;
         let active = self.library_path.clone();
         self.set_status("Exporting library…".into());
@@ -3216,7 +3176,7 @@ impl Reader {
         };
         self.annotation_busy += 1;
         self.persist();
-        let library = self.library.clone();
+        let library = self.library.snapshot();
         let colors = self.config.highlight_colors;
         let task = cx.background_executor().spawn(async move {
             omapdf::annotations::embed(&doc, &library, &colors, &path).map(|counts| (path, counts))
@@ -3253,7 +3213,7 @@ impl Reader {
             let _ = this.update(cx, |this,cx| {
                 this.annotation_busy = this.annotation_busy.saturating_sub(1);
                 this.persist();
-                let result = result.and_then(|imported| omapdf::annotations::merge(&mut this.library,&id,imported));
+                let result = result.and_then(|imported| omapdf::annotations::merge(&mut this.library.write(),&id,imported));
                 let message = match result {
                     Ok((highlights,bookmarks,unsupported)) => {
                         this.persist();
@@ -3633,7 +3593,7 @@ impl Reader {
             }
             "add_bookmark" => {
                 if let Some(location) = self.location() {
-                    self.library.bookmarks.push(Bookmark {
+                    self.library.write().bookmarks.push(Bookmark {
                         meta: omapdf::state::AnnotationMeta::new(),
                         name: argument.into(),
                         location,
@@ -3679,13 +3639,15 @@ impl Reader {
             | "goto_next_highlight_of_type"
             | "goto_prev_highlight_of_type" => {
                 if let Some(doc) = &self.document {
-                    let groups = self.library.documents[&doc.id].highlight_groups();
+                    let library = self.library.read();
+                    let groups = library.documents[&doc.id].highlight_groups();
                     let mut targets: Vec<_> = groups
                         .iter()
                         .map(|fragments| fragments[0])
                         .filter(|h| !name.ends_with("_of_type") || h.kind == self.highlight_type)
                         .map(|h| h.page)
                         .collect();
+                    drop(library);
                     targets.sort_unstable();
                     targets.dedup();
                     let target = if name.contains("next") {
@@ -3711,6 +3673,7 @@ impl Reader {
                 let index = self.selected_highlight().or_else(|| {
                     self.document.as_ref().and_then(|doc| {
                         self.library
+                            .read()
                             .documents
                             .get(&doc.id)?
                             .highlights
@@ -3721,27 +3684,26 @@ impl Reader {
                 if let Some(index) = index
                     && let Some(doc) = &self.document
                 {
-                    let uuid = self.library.documents[&doc.id].highlights[index]
+                    let uuid = self.library.read().documents[&doc.id].highlights[index]
                         .meta
                         .uuid
                         .clone();
-                    self.library.delete_annotation(&uuid);
+                    self.library.write().delete_annotation(&uuid);
                     self.persist();
                 }
             }
             "delete_bookmark" => {
-                if let Some(doc) = &self.document
-                    && let Some(index) = self
-                        .library
+                let uuid = self.document.as_ref().and_then(|doc| {
+                    self.library
+                        .read()
                         .bookmarks
                         .iter()
-                        .enumerate()
-                        .filter(|(_, b)| b.location.document == doc.id)
-                        .min_by_key(|(_, b)| b.location.page.abs_diff(self.page))
-                        .map(|(index, _)| index)
-                {
-                    let uuid = self.library.bookmarks[index].meta.uuid.clone();
-                    self.library.delete_annotation(&uuid);
+                        .filter(|b| b.location.document == doc.id)
+                        .min_by_key(|b| b.location.page.abs_diff(self.page))
+                        .map(|b| b.meta.uuid.clone())
+                });
+                if let Some(uuid) = uuid {
+                    self.library.write().delete_annotation(&uuid);
                     self.persist();
                 }
             }
@@ -3749,11 +3711,11 @@ impl Reader {
                 if let Some(index) = self.nearest_portal_index()
                     && let Some(doc) = &self.document
                 {
-                    let uuid = self.library.documents[&doc.id].portals[index]
+                    let uuid = self.library.read().documents[&doc.id].portals[index]
                         .meta
                         .uuid
                         .clone();
-                    self.library.delete_annotation(&uuid);
+                    self.library.write().delete_annotation(&uuid);
                     self.persist();
                 }
             }
@@ -3770,6 +3732,7 @@ impl Reader {
                     self.preview.as_ref().and(self.preview_target.clone()),
                 ) {
                     self.library
+                        .write()
                         .documents
                         .get_mut(&source.document)
                         .unwrap()
@@ -3806,6 +3769,7 @@ impl Reader {
                 if let Some(source) = self.portal_source.take() {
                     if let Some(destination) = self.location() {
                         self.library
+                            .write()
                             .documents
                             .get_mut(&source.document)
                             .unwrap()
@@ -4048,6 +4012,7 @@ impl Reader {
                 self.startup_commands.clear();
             }
             if let Some(request) = self.pending_unlock.take() {
+                cx.emit(TabChanged);
                 self.cancelled_unlock = Some((
                     request.path.clone(),
                     omapdf::reload::Revision::read(&request.path).ok(),
@@ -4171,6 +4136,7 @@ impl Reader {
                     }
                     Prompt::Password => {
                         if let Some(request) = self.pending_unlock.take() {
+                            cx.emit(TabChanged);
                             self.suppress_open_history = !request.record;
                             self.restore_target = request.restore;
                             self.open_password(request.path, request.page, Some(input), cx);
@@ -4209,18 +4175,21 @@ impl Reader {
                             && let Some(location) = self.location()
                         {
                             if mark.is_uppercase() {
-                                self.library.global_marks.insert(mark, location);
+                                self.library.write().global_marks.insert(mark, location);
                                 self.library
+                                    .write()
                                     .global_mark_metadata
                                     .insert(mark, omapdf::state::AnnotationMeta::new());
                             } else {
                                 self.library
+                                    .write()
                                     .documents
                                     .get_mut(&location.document)
                                     .unwrap()
                                     .marks
                                     .insert(mark, location);
                                 self.library
+                                    .write()
                                     .documents
                                     .get_mut(&self.document.as_ref().unwrap().id)
                                     .unwrap()
@@ -4233,14 +4202,16 @@ impl Reader {
                     }
                     Prompt::JumpMark => {
                         if let Some(mark) = input.chars().next() {
+                            let library = self.library.read();
                             let target = if mark.is_uppercase() {
-                                self.library.global_marks.get(&mark)
+                                library.global_marks.get(&mark)
                             } else {
-                                self.document.as_ref().and_then(|doc| {
-                                    self.library.documents[&doc.id].marks.get(&mark)
-                                })
+                                self.document
+                                    .as_ref()
+                                    .and_then(|doc| library.documents[&doc.id].marks.get(&mark))
                             }
                             .cloned();
+                            drop(library);
                             if let Some(target) = target {
                                 if let Some(location) = self.location() {
                                     self.history.push(location);
@@ -4364,8 +4335,8 @@ impl Reader {
         let mut rows: Vec<(String, Option<Location>)> = vec![];
         let title = match panel {
             Panel::Recent => {
-                for id in &self.library.recent {
-                    if let Some(state) = self.library.documents.get(id) {
+                for id in &self.library.read().recent {
+                    if let Some(state) = self.library.read().documents.get(id) {
                         rows.push((
                             state.path.display().to_string(),
                             Some(Location {
@@ -4381,7 +4352,8 @@ impl Reader {
                 "Recent documents"
             }
             Panel::Bookmarks => {
-                let mut bookmarks: Vec<_> = self.library.bookmarks.iter().collect();
+                let library = self.library.read();
+                let mut bookmarks: Vec<_> = library.bookmarks.iter().collect();
                 if self.config.sort_bookmarks {
                     bookmarks.sort_by_key(|b| (&b.location.document, b.location.page));
                 }
@@ -4402,7 +4374,7 @@ impl Reader {
                 "Bookmarks"
             }
             Panel::Highlights => {
-                for (id, state) in &self.library.documents {
+                for (id, state) in &self.library.read().documents {
                     if !self.panel_global && self.document.as_ref().is_some_and(|doc| &doc.id != id)
                     {
                         continue;
@@ -4580,6 +4552,7 @@ impl Reader {
         }
     }
     fn apply_loaded_config(&mut self, cx: &mut Context<Self>) {
+        cx.emit(TabChanged);
         self.reflow_book(cx);
         if self
             .geometry
@@ -5152,7 +5125,7 @@ impl Reader {
             .find(|link| contains(&link.rect))
             .map(|link| link.target.clone());
         let reference = word.and_then(|word| doc.smart_target(page, word));
-        let highlight = self.library.documents[&doc.id]
+        let highlight = self.library.read().documents[&doc.id]
             .highlights
             .iter()
             .position(|h| {
@@ -5334,11 +5307,12 @@ impl Reader {
                 if let Some(doc) = &self.document
                     && let Some(index) = menu.highlight
                 {
-                    let highlights =
-                        &mut self.library.documents.get_mut(&doc.id).unwrap().highlights;
-                    if index < highlights.len() {
-                        let uuid = highlights[index].meta.uuid.clone();
-                        self.library.delete_annotation(&uuid);
+                    let uuid = self.library.read().documents[&doc.id]
+                        .highlights
+                        .get(index)
+                        .map(|h| h.meta.uuid.clone());
+                    if let Some(uuid) = uuid {
+                        self.library.write().delete_annotation(&uuid);
                         self.persist();
                     }
                 }
@@ -5614,18 +5588,15 @@ impl Reader {
                     .rounded(self.corner_radius(4.))
                     .bg(rgba((color & 0xffffff00) | alpha))
             };
-            let highlights = &self.library.documents[&doc.id].highlights;
-            for highlight in highlights {
-                if self.show_highlights && highlight.page == page_index {
-                    for rect in omapdf::highlight::line_boxes(&highlight.rects) {
-                        page_view = page_view.child(paint_box(
-                            omapdf::highlight::decoration(highlight.kind, rect),
-                            self.config.highlight_colors[(highlight.kind.to_ascii_lowercase()
-                                as usize)
-                                .saturating_sub('a' as usize)
-                                % 26],
-                        ));
-                    }
+            let mut overlays = self.overlays.borrow_mut();
+            if self.show_highlights {
+                for &(kind, rect) in overlays.saved(page_index) {
+                    page_view = page_view.child(paint_box(
+                        rect,
+                        self.config.highlight_colors[(kind.to_ascii_lowercase() as usize)
+                            .saturating_sub('a' as usize)
+                            % 26],
+                    ));
                 }
             }
             if let Some(mark) = self.visual_mark.filter(|mark| mark.page == page_index) {
@@ -5641,8 +5612,6 @@ impl Reader {
                         .border_color(rgba((self.appearance.accent << 8) | 180)),
                 );
             }
-            let mut selected_rects = vec![];
-            let mut matched_rects = vec![];
             let selected_range = self
                 .text_span()
                 .and_then(|span| span.range(page_index, page.words.len()));
@@ -5653,40 +5622,23 @@ impl Reader {
                 let end = self.matches[start..].partition_point(|&(p, _, _)| p == page_index);
                 &self.matches[start..start + end]
             };
-            if selected_range.is_some() || !page_matches.is_empty() {
-                for (index, word) in page.words.iter().enumerate() {
-                    let selected = selected_range
-                        .as_ref()
-                        .is_some_and(|range| range.contains(&index));
-                    let matched = !selected
-                        && page_matches
-                            .iter()
-                            .any(|&(_, a, b)| index >= a && index < b);
-                    if !selected && !matched {
-                        continue;
-                    }
-                    let saved = self.show_highlights
-                        && highlights
-                            .iter()
-                            .any(|h| h.page == page_index && h.rects.contains(&word.rect));
-                    if saved {
-                        continue;
-                    }
-                    if selected {
-                        selected_rects.push(word.rect);
-                    } else {
-                        matched_rects.push(word.rect);
-                    }
-                }
-            }
+            let (selected, matched) = overlays.transient(
+                page_index,
+                &page.words,
+                selected_range,
+                page_matches,
+                self.search_generation,
+                self.show_highlights,
+            );
             for (rects, color) in [
-                (selected_rects, self.config.selection_color),
-                (matched_rects, self.config.search_color),
+                (selected, self.config.selection_color),
+                (matched, self.config.search_color),
             ] {
-                for rect in omapdf::highlight::line_boxes(&rects) {
+                for &rect in rects {
                     page_view = page_view.child(paint_box(rect, color));
                 }
             }
+            drop(overlays);
             for (i, link) in page.links.iter().enumerate() {
                 let target = link.target.clone();
                 let rect = link.rect;
@@ -6769,7 +6721,7 @@ impl Render for Reader {
                     cached.clone()
                 }
                 _ => {
-                    let built = PageLayout::new(&doc.pages, mode, self.page, width, gap);
+                    let built = Arc::new(PageLayout::new(&doc.pages, mode, self.page, width, gap));
                     self.layout_cache = Some((
                         doc.id.clone(),
                         mode,
@@ -6830,17 +6782,28 @@ impl Render for Reader {
                 self.raster_tasks.clear();
                 self.rasters_dirty = false;
             }
-            let mut visible = layout.visible(view_x, view_y, viewport_width, viewport_height);
+            let visible = layout.visible(view_x, view_y, viewport_width, viewport_height);
             self.page_bounds
                 .retain(|index, _| visible.iter().any(|page| page.page == *index));
-            visible.sort_by_key(|p| (p.page != self.page, p.page.abs_diff(self.page)));
+            self.overlays.get_mut().update(
+                self.library.revision.get(),
+                &self.library.read().documents[&doc.id].highlights,
+                visible,
+            );
             self.raster_images
                 .retain(|page, _| visible.iter().any(|p| p.page == *page));
             self.raster_tasks
                 .retain(|page, _| visible.iter().any(|p| p.page == *page));
             let mut current_raster_width = None;
-            for page in &visible {
-                self.request_page_text(page.page, cx);
+            let current = self.page;
+            for page in visible
+                .iter()
+                .filter(|p| p.page == current)
+                .chain(visible.iter().filter(|p| p.page != current))
+            {
+                if self.raster_images.contains_key(&page.page) {
+                    self.request_page_text(page.page, cx);
+                }
                 let raster_width = (page.width * target_width / width * scale_factor)
                     .round()
                     .clamp(64., 8192.) as u32;
@@ -6963,7 +6926,17 @@ impl Render for Reader {
         // afterwards so a warm-cache jump starts its fade in this same frame.
         let page_ready = !self.rasters_dirty && self.raster_images.contains_key(&self.page);
         let page_opacity = if let Some(jump) = &mut self.page_jump {
-            let ready = page_ready || now.duration_since(jump.created).as_secs_f32() > 1.;
+            let elapsed = now.duration_since(jump.created);
+            let ready = page_ready || elapsed >= std::time::Duration::from_secs(1);
+            if !ready && jump.timeout.is_none() {
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(1) - elapsed);
+                jump.timeout = Some(cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }));
+            }
             jump.fade.update(if ready { 1. } else { 0. }, now, enabled)
         } else {
             1.
@@ -6971,9 +6944,10 @@ impl Render for Reader {
         if page_opacity >= 1. {
             self.page_jump = None;
         }
-        // Keep ticking while awaiting a raster too, so the timeout can release
-        // the outgoing snapshot even if rendering fails without another event.
-        self.ui_animating |= self.page_jump.is_some();
+        self.ui_animating |= self
+            .page_jump
+            .as_ref()
+            .is_some_and(|jump| jump.fade.active(now));
         self.ui_animating |= self.toast_transition.active(now);
         if self.ui_animating {
             self.request_scroll_frame(window, cx);
@@ -7632,10 +7606,15 @@ impl Render for Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        if let Some(doc) = &self.document {
+            self.rasterizer.release_document(&doc.id);
+        }
+        self.search_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.index_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.raster_tasks.clear();
-        if self.document.is_some() || self.library != self.library_baseline {
+        if self.document.is_some() {
             self.persist();
         }
     }

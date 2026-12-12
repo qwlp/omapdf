@@ -165,6 +165,7 @@ impl Config {
             }
         };
         match key {
+            "epub_serif" => self.epub.serif = boolean()?,
             "epub_font_size" => self.epub.font_size = numeric(8., 28.)?,
             "epub_line_height" => self.epub.line_height = numeric(1., 2.)?,
             "epub_page_width" => self.epub.width = numeric(240., 900.)?,

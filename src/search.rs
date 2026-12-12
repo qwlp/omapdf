@@ -35,14 +35,28 @@ pub fn pattern(query: &str, options: Options) -> Result<Option<Regex>> {
     ))
 }
 pub fn find(document: &Document, query: &str, options: Options) -> Result<Vec<Hit>> {
+    find_until(
+        document,
+        query,
+        options,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+pub fn find_until(
+    document: &Document,
+    query: &str,
+    options: Options,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<Hit>> {
     let Some(pattern) = pattern(query, options)? else {
         return Ok(vec![]);
     };
-    document.ensure_all_text()?;
+    document.ensure_all_text_until(cancel)?;
     Ok(document
         .pages
         .iter()
         .enumerate()
+        .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
         .flat_map(|(page, content)| {
             content
                 .find_regex(&pattern)

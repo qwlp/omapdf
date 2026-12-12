@@ -158,10 +158,22 @@ for directory in [pathlib.Path('/usr/share/X11/xkb'),pathlib.Path('/usr/share/X1
 files['fonts/ReaderMono.ttf']=root/'assets/fonts/ReaderMono.ttf'
 for weight in ['Regular','Medium','Bold']:
     files['fonts/ReaderSans-'+weight+'.ttf']=root/('assets/fonts/ReaderSans-'+weight+'.ttf')
-# The host config already supplies system/user directories. Repeating them
-# makes fontdb scan every font twice. Keep only the additional bundled directory.
-# A relative font directory is resolved relative to this fontconfig file.
-fonts=b'''<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig><include ignore_missing="yes">/etc/fonts/fonts.conf</include><dir prefix="relative">fonts</dir><cachedir prefix="xdg">fontconfig</cachedir><alias><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias><alias><family>monospace</family><prefer><family>JetBrainsMono NF</family></prefer></alias></fontconfig>'''
+# Host rules may require a newer parser than the bundled Fontconfig (#3).
+# Scan standard font locations directly without importing host XML.
+fonts=b'''<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <dir>/usr/local/share/fonts</dir>
+  <dir prefix="xdg">fonts</dir>
+  <dir>~/.fonts</dir>
+  <dir prefix="relative">fonts</dir>
+  <cachedir>/var/cache/fontconfig</cachedir>
+  <cachedir prefix="xdg">fontconfig</cachedir>
+  <alias><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias>
+  <alias><family>monospace</family><prefer><family>JetBrainsMono NF</family></prefer></alias>
+</fontconfig>
+'''
 records={name:path.read_bytes() for name,path in files.items()};records['fonts.conf']=fonts
 if args.with_software_renderer:records['software-vulkan/icd.json']=b'{"file_format_version":"1.0.0","ICD":{"library_path":"lib/libvulkan_lvp.so","api_version":"1.3.0"}}'
 payload=output/('portable-appimage-payload.gz' if args.with_software_renderer else 'portable-payload.gz')

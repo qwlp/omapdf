@@ -11,6 +11,7 @@ import platform
 import re
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -30,6 +31,13 @@ with tempfile.TemporaryDirectory(prefix='omapdf-runtime-test-') as temporary:
                             text=True, capture_output=True, check=True, timeout=60)
     runtime, = (temporary / 'omapdf/runtime').glob('*/COMPLETE')
     runtime = runtime.parent
+    fonts = ET.parse(runtime / 'fonts.conf')
+    assert fonts.find('.//include') is None, 'Bundled Fontconfig must not parse host rules'
+    directories = [(node.get('prefix'), node.text) for node in fonts.findall('dir')]
+    for directory in [(None, '/usr/share/fonts'), (None, '/usr/local/share/fonts'),
+                      ('xdg', 'fonts'), (None, '~/.fonts'), ('relative', 'fonts')]:
+        assert directories.count(directory) == 1, (directory, directories)
+
     # Inspect the extracted artifact, not just a build-time manifest. Check all
     # glibc companions too: deleting only libc still allows an ABI mismatch.
     for path in (runtime / 'lib').rglob('*'):

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.15
+
+- Fix startup warnings on systems with newer Fontconfig rules (#3). Portable
+  builds scan standard system, user and bundled font directories directly.
+  Custom host Fontconfig rules and extra directories are no longer imported.
+
 ## 0.0.14
 
 - Add native two-finger touchpad pinch zoom on Wayland, anchored beneath the cursor.

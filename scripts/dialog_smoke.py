@@ -71,8 +71,27 @@ with tempfile.TemporaryDirectory(prefix='omapdf-dialog-') as temporary:
         w=clients()[0];x,y=w['at'];dispatch(f'hl.dsp.cursor.move({{x={x+20},y={y+120}}})');key('mouse:272');time.sleep(.3)
         capture('/tmp/omapdf-dialog-dismissed.png');assert page()==1
         remote('settings');time.sleep(.3);capture('/tmp/omapdf-dialog-settings.png')
+        remote('close');time.sleep(.2)
+        # Docked left TOC pane mode: stays open across jumps, supports expand/filter, and toggles with t.
+        remote('set_preference toc_sidebar 1');time.sleep(.2)
+        remote('collapse_toc');remote('goto_toc');time.sleep(.4);capture('/tmp/omapdf-toc-sidebar.png')
+        # Click "Part two" (second row in folded pane) and verify navigation keeps pane open.
+        w=clients()[0];x,y=w['at']
+        dispatch(f'hl.dsp.cursor.move({{x={x+100},y={y+32+36+44+38+48}}})');key('mouse:272');time.sleep(.3)
+        wait(lambda:page()==2)
+        remote('expand_toc');time.sleep(.3);capture('/tmp/omapdf-toc-sidebar-expanded.png')
+        # Focus the left-pane filter input, filter to "routing", jump with keyboard.
+        dispatch(f'hl.dsp.cursor.move({{x={x+100},y={y+32+36+44+15}}})');key('mouse:272');time.sleep(.2)
+        for ch in 'routing':key(ch)
+        key('Down');key('Down');key('Return');wait(lambda:page()==1)
+        capture('/tmp/omapdf-toc-sidebar-filtered.png')
+        # Normal reading key 't' toggles the docked pane closed after Enter exits filter mode.
+        key('t');time.sleep(.3);capture('/tmp/omapdf-toc-sidebar-closed.png')
+        # Toggling toc_sidebar back off closes an open pane immediately.
+        remote('goto_toc');time.sleep(.25)
+        remote('set_preference toc_sidebar 0');time.sleep(.25)
         remote('quit');process.wait(timeout=5);assert process.returncode==0
-        print('PASS: nested native outline, default folding, mouse collapse/expand all, filtered ancestor context, keyboard navigation, centered dialogs, backdrop dismissal')
+        print('PASS: nested native outline, default folding, mouse collapse/expand all, filtered ancestor context, keyboard navigation, centered dialogs, backdrop dismissal, docked left TOC pane')
     finally:
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         if prior:dispatch('hl.dsp.focus({window='+json.dumps('address:'+prior)+'})')

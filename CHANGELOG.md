@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.17
+
+- Add a `toc_sidebar` option (**Settings → Navigation → Table of contents in left pane**)
+  to display the table of contents in a docked, resizable left pane instead of a popup dialog.
+- Keep the docked table of contents open while reading, scrolling, zooming, and jumping
+  between chapters, with active-section highlighting, fold/unfold controls, live filtering,
+  and independent smooth wheel scrolling.
+
 ## 0.0.16
 
 - Release unused GPU textures, share library data across tabs, and keep the

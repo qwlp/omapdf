@@ -290,6 +290,13 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Toggle,
     },
     Setting {
+        key: "toc_sidebar",
+        title: "Table of contents in left pane",
+        description: "Show the table of contents in a docked left pane instead of a popup dialog",
+        section: "Navigation",
+        kind: Kind::Toggle,
+    },
+    Setting {
         key: "flat_toc",
         title: "Flat table of contents",
         description: "Remove chapter indentation in the contents list",

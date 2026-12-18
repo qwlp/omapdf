@@ -165,6 +165,10 @@ mod tests {
             candidates("set_preference page_layout sp", &[])[0].value,
             "set_preference page_layout spread"
         );
+        assert_eq!(
+            candidates("set_preference toc_s", &[])[0].value,
+            "set_preference toc_sidebar"
+        );
         assert!(candidates("search arbitrary text", &[]).is_empty());
     }
     #[test]

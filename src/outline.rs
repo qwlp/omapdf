@@ -47,6 +47,15 @@ pub fn visible(
     included.into_iter().collect()
 }
 
+/// Return the visible outline entry that owns `page`, if any heading starts on or before it.
+pub fn active_heading(entries: &[Outline], visible: &[usize], page: usize) -> Option<usize> {
+    visible
+        .iter()
+        .copied()
+        .filter(|&index| entries.get(index).is_some_and(|entry| entry.page <= page))
+        .max_by_key(|&index| entries[index].page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +122,32 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5]
         );
         assert!(collapsed_branches(&[]).is_empty());
+    }
+    #[test]
+    fn active_heading_tracks_current_page_and_folded_ancestors() {
+        let entries: Vec<_> = [
+            ("Part one", 0, 1),
+            ("Chapter one", 1, 1),
+            ("Section", 2, 3),
+            ("Part two", 0, 6),
+            ("Cover link", 0, 0),
+        ]
+        .into_iter()
+        .map(|(title, depth, page)| Outline {
+            title: title.into(),
+            depth,
+            page,
+            position: None,
+        })
+        .collect();
+        let expanded = visible(&entries, &BTreeSet::new(), "", false);
+        assert_eq!(active_heading(&entries, &expanded, 0), Some(4));
+        assert_eq!(active_heading(&entries, &expanded, 1), Some(1));
+        assert_eq!(active_heading(&entries, &expanded, 4), Some(2));
+        assert_eq!(active_heading(&entries, &expanded, 8), Some(3));
+        let folded = collapsed_branches(&entries);
+        let collapsed = visible(&entries, &folded, "", false);
+        assert_eq!(active_heading(&entries, &collapsed, 4), Some(0));
+        assert_eq!(active_heading(&entries, &[], 0), None);
     }
 }

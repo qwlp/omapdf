@@ -88,6 +88,10 @@ fn omapdf_preferences_roundtrip_preserves_unknown_options_and_comments() {
         Config::load(directory.path()).unwrap().highlight_colors[25],
         0x33669966
     );
+    assert!(!config.toc_sidebar);
+    config.set_preference("toc_sidebar", "1").unwrap();
+    assert!(Config::load(directory.path()).unwrap().toc_sidebar);
+    assert!(config.set_preference("toc_sidebar", "yes").is_err());
 }
 
 #[test]

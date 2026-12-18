@@ -136,11 +136,17 @@ pub struct Reader {
     rasterizer: Arc<Rasterizer>,
     motion: ScrollMotion,
     animation_time: Option<std::time::Instant>,
-    menu_motions: [ScrollMotion; 5],
-    menu_offsets: [Option<f32>; 5],
+    menu_motions: [ScrollMotion; 6],
+    menu_offsets: [Option<f32>; 6],
     menu_time: Option<std::time::Instant>,
     settings_scroll: ScrollHandle,
     completion_scroll: UniformListScrollHandle,
+    toc_scroll: UniformListScrollHandle,
+    toc_pane: bool,
+    toc_pane_width: f32,
+    toc_resizing: Option<(f32, f32)>,
+    toc_index: usize,
+    toc_filter: String,
     completion_seed: Option<String>,
     completion_index: usize,
     completion_selected: bool,
@@ -463,10 +469,16 @@ impl Reader {
             motion,
             animation_time: None,
             menu_motions: std::array::from_fn(|_| ScrollMotion::default()),
-            menu_offsets: [None; 5],
+            menu_offsets: [None; 6],
             menu_time: None,
             settings_scroll: ScrollHandle::new(),
             completion_scroll: UniformListScrollHandle::new(),
+            toc_scroll: UniformListScrollHandle::new(),
+            toc_pane: false,
+            toc_pane_width: 280.,
+            toc_resizing: None,
+            toc_index: 0,
+            toc_filter: String::new(),
             completion_seed: None,
             completion_index: 0,
             completion_selected: false,
@@ -1182,9 +1194,29 @@ impl Reader {
                     self.fit = location.fit;
                     self.pending_offset = Some(location.offset);
                 }
+                let same_document = self
+                    .document
+                    .as_ref()
+                    .is_some_and(|previous| previous.path == doc.path);
                 self.collapsed_headings = omapdf::outline::collapsed_branches(&doc.outline);
+                if !same_document {
+                    self.toc_filter.clear();
+                    self.toc_index = 0;
+                    self.toc_scroll
+                        .0
+                        .borrow()
+                        .base_handle
+                        .set_offset(point(px(0.), px(0.)));
+                    if self.toc_filter_active() {
+                        self.prompt = None;
+                        self.input = TextBuffer::default();
+                    }
+                }
                 if let Some(previous) = self.document.replace(doc) {
                     self.rasterizer.release_document(&previous.id);
+                }
+                if self.toc_pane_open() {
+                    self.sync_toc_index_to_page();
                 }
                 self.prepare_text_index(cx);
                 self.selection = None;
@@ -1928,14 +1960,33 @@ impl Reader {
             .into_any_element()
     }
 
-    fn menu_handles(&self) -> [ScrollHandle; 5] {
+    fn menu_handles(&self) -> [ScrollHandle; 6] {
         [
             self.settings_scroll.clone(),
             self.panel_scroll.0.borrow().base_handle.clone(),
             self.search_scroll.0.borrow().base_handle.clone(),
             self.context_scroll.clone(),
             self.completion_scroll.0.borrow().base_handle.clone(),
+            self.toc_scroll.0.borrow().base_handle.clone(),
         ]
+    }
+
+    fn active_menu_scroll(&self) -> Option<usize> {
+        if self.context_menu.is_some() {
+            Some(3)
+        } else if self.prompt == Some(Prompt::Command) {
+            Some(4)
+        } else if let Some(panel) = self.panel {
+            Some(match panel {
+                Panel::Settings => 0,
+                Panel::Search => 2,
+                _ => 1,
+            })
+        } else if self.toc_pane_open() {
+            Some(5)
+        } else {
+            None
+        }
     }
 
     fn menu_wheel(&mut self, event: &ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
@@ -1950,11 +2001,20 @@ impl Reader {
                 _ => 1,
             })
         };
-        let Some(index) = index else {
-            return;
-        };
+        if let Some(index) = index {
+            self.scroll_menu_index(index, event, window, cx);
+        }
+    }
+
+    fn scroll_menu_index(
+        &mut self,
+        index: usize,
+        event: &ScrollWheelEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let handle = self.menu_handles()[index].clone();
-        // Consume modal wheel input even at its edges, so it cannot reach the document.
+        // Consume wheel input over a modal or pane even at its edges, so it cannot reach the document.
         cx.stop_propagation();
         if !handle.bounds().contains(&event.position) {
             return;
@@ -1993,17 +2053,7 @@ impl Reader {
             .replace(now)
             .map(|last| now.duration_since(last).as_secs_f32())
             .unwrap_or(1. / 60.);
-        let active = if self.context_menu.is_some() {
-            Some(3)
-        } else if self.prompt == Some(Prompt::Command) {
-            Some(4)
-        } else {
-            self.panel.map(|panel| match panel {
-                Panel::Settings => 0,
-                Panel::Search => 2,
-                _ => 1,
-            })
-        };
+        let active = self.active_menu_scroll();
         for (index, handle) in self.menu_handles().into_iter().enumerate() {
             let motion = &mut self.menu_motions[index];
             let offset = handle.offset();
@@ -2211,7 +2261,7 @@ impl Reader {
         };
         let (horizontal, length, thumb, _, limit) = self.scrollbar_metrics();
         let coordinate = if horizontal {
-            f32::from(pointer.x)
+            f32::from(pointer.x) - self.viewport_origin[0]
         } else {
             f32::from(pointer.y) - self.viewport_origin[1]
         };
@@ -3534,7 +3584,20 @@ impl Reader {
                     self.rasters_dirty = true;
                 }
             }
-            "goto_toc" => self.show_panel(Panel::Toc, cx),
+            "goto_toc" => {
+                if self.config.toc_sidebar {
+                    self.toc_pane = !self.toc_pane;
+                    self.page_jump = None;
+                    if self.toc_pane {
+                        self.sync_toc_index_to_page();
+                    } else if self.toc_filter_active() {
+                        self.prompt = None;
+                        self.input = TextBuffer::default();
+                    }
+                } else {
+                    self.show_panel(Panel::Toc, cx);
+                }
+            }
             "collapse_toc" | "expand_toc" => {
                 self.collapsed_headings = if name == "collapse_toc" {
                     self.document
@@ -3544,12 +3607,21 @@ impl Reader {
                 } else {
                     BTreeSet::new()
                 };
-                self.panel_filter.clear();
-                if self.prompt == Some(Prompt::Filter) {
+                if self.toc_filter_active()
+                    || (self.panel == Some(Panel::Toc) && self.prompt == Some(Prompt::Filter))
+                {
                     self.input = TextBuffer::default();
                 }
+                self.panel_filter.clear();
                 self.panel_index = 0;
                 self.panel_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(0.)));
+                self.toc_filter.clear();
+                self.toc_index = 0;
+                self.toc_scroll
                     .0
                     .borrow()
                     .base_handle
@@ -3942,7 +4014,8 @@ impl Reader {
             &event.keystroke,
             self.context_menu.is_some() || self.layout_menu,
             self.prompt,
-            self.panel,
+            self.panel
+                .or_else(|| self.toc_filter_active().then_some(Panel::Toc)),
         );
         if self.context_menu.is_some() {
             let key = &key.key;
@@ -4002,6 +4075,14 @@ impl Reader {
             return;
         }
         if key.key == "escape" {
+            if self.toc_filter_active() {
+                self.prompt = None;
+                self.input = TextBuffer::default();
+                self.count.clear();
+                self.sequence.clear();
+                cx.notify();
+                return;
+            }
             if self.region_mode {
                 self.startup_commands.clear();
             }
@@ -4086,10 +4167,15 @@ impl Reader {
                     self.input.replace(None, &text, false);
                 }
             } else if prompt == Prompt::Filter
-                && self.panel == Some(Panel::Toc)
+                && (self.panel == Some(Panel::Toc) || self.toc_filter_active())
                 && matches!(key.key.as_str(), "left" | "right")
             {
-                if let Some(&index) = self.visible_headings().get(self.panel_index) {
+                let (headings, active_index) = if self.toc_filter_active() {
+                    (self.toc_visible_headings(), self.toc_index)
+                } else {
+                    (self.visible_headings(), self.panel_index)
+                };
+                if let Some(&index) = headings.get(active_index) {
                     if key.key == "left" {
                         self.collapsed_headings.insert(index);
                     } else {
@@ -4097,17 +4183,30 @@ impl Reader {
                     }
                 }
             } else if prompt == Prompt::Filter && matches!(key.key.as_str(), "up" | "down") {
-                let length = self.panel_rows().1.len();
-                self.panel_index = if key.key == "up" {
-                    self.panel_index.saturating_sub(1)
+                if self.toc_filter_active() {
+                    let length = self.toc_visible_headings().len();
+                    self.toc_index = if key.key == "up" {
+                        self.toc_index.saturating_sub(1)
+                    } else {
+                        (self.toc_index + 1).min(length.saturating_sub(1))
+                    };
+                    self.toc_scroll
+                        .scroll_to_item(self.toc_index, ScrollStrategy::Top);
                 } else {
-                    (self.panel_index + 1).min(length.saturating_sub(1))
-                };
-                self.panel_scroll
-                    .scroll_to_item(self.panel_index, ScrollStrategy::Top);
+                    let length = self.panel_rows().1.len();
+                    self.panel_index = if key.key == "up" {
+                        self.panel_index.saturating_sub(1)
+                    } else {
+                        (self.panel_index + 1).min(length.saturating_sub(1))
+                    };
+                    self.panel_scroll
+                        .scroll_to_item(self.panel_index, ScrollStrategy::Top);
+                }
             } else if key.key == "backspace" {
                 self.input.backspace();
-                if prompt == Prompt::Filter {
+                if self.toc_filter_active() {
+                    self.toc_index = 0;
+                } else if prompt == Prompt::Filter {
                     self.panel_index = 0;
                 }
             } else if key.key == "enter"
@@ -4122,7 +4221,8 @@ impl Reader {
                 ) {
                     self.input.replace(None, text, false);
                 }
-                let row = if prompt == Prompt::Filter {
+                let toc_filter = self.toc_filter_active();
+                let row = if prompt == Prompt::Filter && !toc_filter {
                     self.panel_rows().1.get(self.panel_index).cloned()
                 } else {
                     None
@@ -4143,9 +4243,14 @@ impl Reader {
                         }
                     }
                     Prompt::Filter => {
-                        self.panel_filter = input;
-                        if let Some((label, location)) = row {
-                            self.activate_row(label, location, window, cx);
+                        if toc_filter {
+                            self.toc_filter = input;
+                            self.activate_toc_heading(self.toc_index, cx);
+                        } else {
+                            self.panel_filter = input;
+                            if let Some((label, location)) = row {
+                                self.activate_row(label, location, window, cx);
+                            }
                         }
                     }
                     Prompt::Preference => {
@@ -4449,21 +4554,7 @@ impl Reader {
                                 entry.title,
                                 entry.page + 1
                             ),
-                            Some(Location {
-                                document: doc.id.clone(),
-                                page: entry.page,
-                                zoom: self.zoom,
-                                fit: self.fit,
-                                offset: entry
-                                    .position
-                                    .map(|[x, y]| {
-                                        [
-                                            -x / doc.pages[entry.page].width,
-                                            -y / doc.pages[entry.page].width,
-                                        ]
-                                    })
-                                    .unwrap_or([0., 0.]),
-                            }),
+                            self.outline_location(index),
                         ));
                     }
                 }
@@ -4566,6 +4657,7 @@ impl Reader {
         self.dark = self.config.dark;
         self.show_highlights = self.config.highlights;
         self.show_statusbar = self.config.statusbar;
+        self.sync_toc_sidebar_mode();
         self.rasterizer.set_contrast(self.config.dark_contrast);
         self.rasterizer.set_quality(self.config.render_scale);
         self.rasterizer.set_sharpness(self.config.render_sharpness);
@@ -4634,6 +4726,10 @@ impl Reader {
                 }
                 if key == "show_statusbar" {
                     self.show_statusbar = self.config.statusbar;
+                }
+                if key == "toc_sidebar" {
+                    self.sync_toc_sidebar_mode();
+                    self.page_jump = None;
                 }
                 self.rasterizer.set_contrast(self.config.dark_contrast);
                 self.rasterizer.set_quality(self.config.render_scale);
@@ -6187,6 +6283,68 @@ impl Reader {
             .into_any_element()
     }
 
+    fn toc_pane_open(&self) -> bool {
+        self.config.toc_sidebar && self.toc_pane
+    }
+
+    fn toc_filter_active(&self) -> bool {
+        self.panel.is_none() && self.toc_pane_open() && self.prompt == Some(Prompt::Filter)
+    }
+
+    fn finish_toc_filter(&mut self) {
+        if self.toc_filter_active() {
+            self.toc_filter = std::mem::take(&mut self.input).text;
+            self.prompt = None;
+        }
+    }
+
+    fn toc_pane_width(&self, reader_width: f32) -> f32 {
+        if self.toc_pane_open() {
+            let max_width = (reader_width - 240.).clamp(120., 520.);
+            let min_width = 180.0_f32.min(max_width);
+            self.toc_pane_width.clamp(min_width, max_width)
+        } else {
+            0.
+        }
+    }
+
+    fn sync_toc_sidebar_mode(&mut self) {
+        if self.config.toc_sidebar {
+            if self.panel == Some(Panel::Toc) {
+                self.panel = None;
+                if self.prompt == Some(Prompt::Filter) {
+                    self.prompt = None;
+                    self.input = TextBuffer::default();
+                }
+                self.toc_pane = true;
+                self.sync_toc_index_to_page();
+            }
+        } else {
+            if self.panel.is_none() && self.toc_pane && self.prompt == Some(Prompt::Filter) {
+                self.prompt = None;
+                self.input = TextBuffer::default();
+            }
+            self.toc_pane = false;
+            self.toc_resizing = None;
+        }
+    }
+
+    fn outline_location(&self, index: usize) -> Option<Location> {
+        let doc = self.document.as_ref()?;
+        let entry = doc.outline.get(index)?;
+        let page = doc.pages.get(entry.page)?;
+        Some(Location {
+            document: doc.id.clone(),
+            page: entry.page,
+            zoom: self.zoom,
+            fit: self.fit,
+            offset: entry
+                .position
+                .map(|[x, y]| [-x / page.width, -y / page.width])
+                .unwrap_or([0., 0.]),
+        })
+    }
+
     fn visible_headings(&self) -> Vec<usize> {
         let filter = if self.prompt == Some(Prompt::Filter) {
             &self.input.text
@@ -6204,6 +6362,444 @@ impl Reader {
                 )
             })
             .unwrap_or_default()
+    }
+
+    fn toc_visible_headings(&self) -> Vec<usize> {
+        let filter = if self.toc_filter_active() {
+            &self.input.text
+        } else {
+            &self.toc_filter
+        };
+        self.document
+            .as_ref()
+            .map(|doc| {
+                omapdf::outline::visible(
+                    &doc.outline,
+                    &self.collapsed_headings,
+                    filter,
+                    self.config.flat_toc,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn sync_toc_index_to_page(&mut self) {
+        let headings = self.toc_visible_headings();
+        if let Some(doc) = &self.document
+            && let Some(active) =
+                omapdf::outline::active_heading(&doc.outline, &headings, self.page)
+            && let Some(row) = headings.iter().position(|&index| index == active)
+        {
+            self.toc_index = row;
+            self.toc_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        } else {
+            self.toc_index = self.toc_index.min(headings.len().saturating_sub(1));
+        }
+    }
+
+    fn activate_toc_heading(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(&index) = self.toc_visible_headings().get(row)
+            && let Some(location) = self.outline_location(index)
+        {
+            if let Some(current) = self.location() {
+                self.history.push(current);
+            }
+            self.toc_index = row;
+            self.restore(location, cx);
+            cx.notify();
+        }
+    }
+
+    fn toc_pane_view(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.appearance;
+        let editing = self.toc_filter_active();
+        let filter_text = if editing {
+            &self.input.text
+        } else {
+            &self.toc_filter
+        };
+        let input_display = if filter_text.is_empty() {
+            "Filter…".to_owned()
+        } else if editing {
+            format!(
+                "{}▏{}",
+                &filter_text[..self.input.selection.end],
+                &filter_text[self.input.selection.end..]
+            )
+        } else {
+            filter_text.clone()
+        };
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let input_styled = StyledText::new(input_display).with_highlights(
+            if editing && !self.input.selection.is_empty() {
+                vec![(
+                    self.input.selection.clone(),
+                    HighlightStyle {
+                        background_color: Some(rgb(theme.selection).into()),
+                        ..Default::default()
+                    },
+                )]
+            } else {
+                vec![]
+            },
+        );
+        let clear_hover = theme.panel;
+        let filter_field = div()
+            .id("toc-filter-input")
+            .relative()
+            .min_h(px(30.))
+            .px_2()
+            .py_1()
+            .rounded(self.corner_radius(6.))
+            .border_1()
+            .border_color(rgb(if editing { theme.accent } else { theme.border }))
+            .bg(rgb(theme.surface))
+            .text_xs()
+            .overflow_hidden()
+            .cursor_text()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(filter_text.is_empty(), |v| v.text_color(rgb(theme.muted)))
+                    .child(input_styled),
+            )
+            .when(!filter_text.is_empty(), |v| {
+                v.child(
+                    div()
+                        .id("toc-filter-clear")
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(self.corner_radius(4.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(clear_hover)))
+                        .child(
+                            svg()
+                                .path("icons/x.svg")
+                                .size(px(12.))
+                                .text_color(rgb(theme.muted)),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toc_filter.clear();
+                            if this.toc_filter_active() {
+                                this.input = TextBuffer::default();
+                            }
+                            this.toc_index = 0;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window);
+                    if this.panel.is_none() && !this.toc_filter_active() {
+                        this.prompt = Some(Prompt::Filter);
+                        this.input = TextBuffer::default();
+                        this.input.replace(None, &this.toc_filter, false);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.toc_filter_active() {
+                    this.finish_toc_filter();
+                    cx.notify();
+                }
+            }))
+            .when(editing, |field| {
+                field.child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, bounds, window, cx| {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, entity.clone()),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            });
+
+        let headings = self.toc_visible_headings();
+        let current_heading = self
+            .document
+            .as_ref()
+            .and_then(|doc| omapdf::outline::active_heading(&doc.outline, &headings, self.page));
+        let close_hover = theme.surface;
+        let close_tooltip_theme = theme.clone();
+        let close_button = div()
+            .id("toc-pane-close")
+            .size(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(self.corner_radius(4.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(close_hover)))
+            .child(
+                svg()
+                    .path("icons/x.svg")
+                    .size(px(16.))
+                    .text_color(rgb(theme.foreground)),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| crate::helper::Hint {
+                    label: "Close contents · t".into(),
+                    appearance: close_tooltip_theme.clone(),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.is_right_click() {
+                    return;
+                }
+                if this.toc_filter_active() {
+                    this.prompt = None;
+                    this.input = TextBuffer::default();
+                }
+                this.toc_pane = false;
+                this.page_jump = None;
+                this.focus.focus(window);
+                cx.notify();
+            }));
+
+        let resize_hover = theme.accent;
+        div()
+            .id("toc-pane")
+            .relative()
+            .flex_shrink_0()
+            .w(px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.panel))
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                svg()
+                                    .path("icons/book-open.svg")
+                                    .size(px(15.))
+                                    .text_color(rgb(theme.muted)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Contents"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(!self.config.flat_toc, |v| {
+                                v.child(self.tool(
+                                    "toc-pane-collapse-all",
+                                    "Collapse all",
+                                    "collapse_toc",
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.tool(
+                                    "toc-pane-expand-all",
+                                    "Expand all",
+                                    "expand_toc",
+                                    false,
+                                    cx,
+                                ))
+                            })
+                            .child(close_button),
+                    ),
+            )
+            .child(div().px_3().pb_2().child(filter_field))
+            .child(if headings.is_empty() {
+                div()
+                    .flex_1()
+                    .p_3()
+                    .text_xs()
+                    .text_color(rgb(theme.muted))
+                    .child(
+                        if self
+                            .document
+                            .as_ref()
+                            .is_none_or(|doc| doc.outline.is_empty())
+                        {
+                            "This document has no table of contents."
+                        } else {
+                            "No results"
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "toc-pane-rows",
+                    headings.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let theme = &this.appearance;
+                        let hover = theme.surface;
+                        let editing = this.toc_filter_active();
+                        range
+                            .filter_map(|i| {
+                                let &index = headings.get(i)?;
+                                let doc = this.document.as_ref()?;
+                                let entry = doc.outline.get(index)?;
+                                let children = doc
+                                    .outline
+                                    .get(index + 1)
+                                    .is_some_and(|next| next.depth > entry.depth);
+                                let depth = if this.config.flat_toc { 0 } else { entry.depth };
+                                let folded = this.collapsed_headings.contains(&index);
+                                let is_current = current_heading == Some(index);
+                                let is_selected =
+                                    (editing && i == this.toc_index) || (!editing && is_current);
+                                let mut row = div()
+                                    .id(("toc-row", i))
+                                    .w_full()
+                                    .h(px(32.))
+                                    .pl(px(6. + depth as f32 * 14.))
+                                    .pr_2()
+                                    .rounded(this.corner_radius(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(rgb(hover)))
+                                    .when(is_selected, |v| v.bg(rgb(theme.selection)))
+                                    .when(is_current, |v| v.text_color(rgb(theme.accent)))
+                                    .child(
+                                        div()
+                                            .id(("toc-heading-fold", index))
+                                            .size(px(18.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .when(children && !this.config.flat_toc, |v| {
+                                                v.child(
+                                                    svg()
+                                                        .path(if folded {
+                                                            "icons/chevron-right.svg"
+                                                        } else {
+                                                            "icons/chevron-down.svg"
+                                                        })
+                                                        .size(px(14.))
+                                                        .text_color(rgb(theme.muted)),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if children {
+                                                    if !this.collapsed_headings.remove(&index) {
+                                                        this.collapsed_headings.insert(index);
+                                                    }
+                                                    let len = this.toc_visible_headings().len();
+                                                    this.toc_index =
+                                                        this.toc_index.min(len.saturating_sub(1));
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .when(depth == 0, |v| {
+                                                v.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .child(entry.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(if is_current {
+                                                theme.accent
+                                            } else {
+                                                theme.muted
+                                            }))
+                                            .child((entry.page + 1).to_string()),
+                                    );
+                                if entry.title.chars().count() > 24 {
+                                    let title = entry.title.clone();
+                                    let appearance = theme.clone();
+                                    row = row.tooltip(move |_, cx| {
+                                        cx.new(|_| crate::helper::Hint {
+                                            label: title.clone().into(),
+                                            appearance: appearance.clone(),
+                                        })
+                                        .into()
+                                    });
+                                }
+                                Some(row.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.finish_toc_filter();
+                                    this.activate_toc_heading(i, cx);
+                                    this.focus.focus(window);
+                                })))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.toc_scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .px_2()
+                .pb_2()
+                .into_any_element()
+            })
+            .child(
+                div()
+                    .id("toc-pane-resize")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(4.))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(move |style| style.bg(rgb(resize_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.toc_resizing =
+                                Some((f32::from(event.position.x), this.toc_pane_width));
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn corner_radius(&self, pixels: f32) -> Pixels {
@@ -6619,9 +7215,11 @@ impl Render for Reader {
         }
         let padding = self.config.page_padding;
         let viewport = self.reader_viewport(window);
-        let available = (f32::from(viewport.width) - padding * 2.).max(150.);
+        let reader_width = f32::from(viewport.width).max(150.);
+        let toc_width = self.toc_pane_width(reader_width);
+        let viewport_width = (reader_width - toc_width).max(150.);
+        let available = (viewport_width - padding * 2.).max(150.);
         let mode = self.config.layout;
-        let viewport_width = f32::from(viewport.width).max(150.);
         let viewport_height = (f32::from(viewport.height) - 36.).max(100.);
         let columns = if mode == LayoutMode::Spread { 2. } else { 1. };
         let gap = 16.;
@@ -6658,7 +7256,11 @@ impl Render for Reader {
         } else {
             self.zoom_transition = None;
         }
-        self.viewport_origin = [0., 66.];
+        let tab_insets = self.tab_insets();
+        self.viewport_origin = [
+            f32::from(tab_insets.width) + toc_width,
+            f32::from(tab_insets.height) + 36.,
+        ];
         self.viewport_size = [viewport_width, viewport_height];
         self.display_width = width;
         if self.motion.target.is_some() {
@@ -6985,7 +7587,9 @@ impl Render for Reader {
         let prompt = self
             .prompt
             .filter(|prompt| {
-                *prompt != Prompt::Search && !(self.panel.is_some() && *prompt == Prompt::Filter)
+                *prompt != Prompt::Search
+                    && !((self.panel.is_some() || self.toc_pane_open())
+                        && *prompt == Prompt::Filter)
             })
             .map(|prompt| match prompt {
                 Prompt::Command => ":",
@@ -7021,6 +7625,7 @@ impl Render for Reader {
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if this.region_mode {
                     if event.button == MouseButton::Left
+                        && f32::from(event.position.x) >= this.viewport_origin[0]
                         && f32::from(event.position.y) >= this.viewport_origin[1]
                     {
                         let point = [f32::from(event.position.x), f32::from(event.position.y)];
@@ -7031,6 +7636,15 @@ impl Render for Reader {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if let Some((start_x, start_width)) = this.toc_resizing {
+                    let reader_width = f32::from(this.reader_viewport(window).width).max(150.);
+                    let max_width = (reader_width - 240.).clamp(120., 520.);
+                    let min_width = 180.0_f32.min(max_width);
+                    this.toc_pane_width = (start_width + (f32::from(event.position.x) - start_x))
+                        .clamp(min_width, max_width);
+                    cx.notify();
+                    return;
+                }
                 if this.scrollbar_grab.is_some() {
                     this.drag_scrollbar(event.position, cx);
                     return;
@@ -7044,6 +7658,10 @@ impl Render for Reader {
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left && this.toc_resizing.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
                 if event.button == MouseButton::Left && this.scrollbar_grab.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
@@ -7056,6 +7674,7 @@ impl Render for Reader {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.toc_resizing = None;
                     this.scrollbar_grab = None;
                     if this.region_mode {
                         this.finish_region(event.position, window, cx);
@@ -7089,7 +7708,7 @@ impl Render for Reader {
                         "contents-button",
                         "Contents · t",
                         "goto_toc",
-                        self.panel == Some(Panel::Toc),
+                        self.panel == Some(Panel::Toc) || self.toc_pane_open(),
                         cx,
                     ))
                     .child(self.tool(
@@ -7201,24 +7820,31 @@ impl Render for Reader {
                     )),
             )
             .child(
-                div().flex().flex_1().min_h_0().child(
-                    div()
-                        .id("pages")
-                        .relative()
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                if this.document.is_some() {
-                                    this.open_context(this.page, event.position, cx);
-                                }
-                            }),
-                        )
-                        .track_scroll(&self.scroll)
-                        .overflow_scroll()
-                        .flex_1()
-                        .min_w_0()
-                        .child(page_view),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(toc_width > 0., |row| {
+                        row.child(self.toc_pane_view(toc_width, cx))
+                    })
+                    .child(
+                        div()
+                            .id("pages")
+                            .relative()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    if this.document.is_some() {
+                                        this.open_context(this.page, event.position, cx);
+                                    }
+                                }),
+                            )
+                            .track_scroll(&self.scroll)
+                            .overflow_scroll()
+                            .flex_1()
+                            .min_w_0()
+                            .child(page_view),
+                    ),
             )
             .when(self.layout_menu || layout_opacity > 0., |view| {
                 view.child(
@@ -7296,7 +7922,7 @@ impl Render for Reader {
                         .absolute()
                         .bg(rgb(self.appearance.panel))
                         .when(horizontal, |bar| {
-                            bar.left_0().bottom_0().w(px(length)).h(px(12.))
+                            bar.left(px(toc_width)).bottom_0().w(px(length)).h(px(12.))
                         })
                         .when(!horizontal, |bar| {
                             bar.right_0().top(px(36.)).h(px(length)).w(px(12.))
@@ -7305,9 +7931,9 @@ impl Render for Reader {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 let coordinate = if horizontal {
-                                    f32::from(event.position.x)
+                                    f32::from(event.position.x) - this.viewport_origin[0]
                                 } else {
-                                    f32::from(event.position.y) - 66.
+                                    f32::from(event.position.y) - this.viewport_origin[1]
                                 };
                                 this.scrollbar_grab = Some(
                                     if coordinate >= position && coordinate <= position + thumb {
@@ -7392,7 +8018,7 @@ impl Render for Reader {
                 )
             })
             .when(self.prompt == Some(Prompt::Command), |view| {
-                view.child(self.command_box(viewport_width, cx))
+                view.child(self.command_box(reader_width, cx))
             })
             .when(
                 prompt.is_some() && self.prompt != Some(Prompt::Command),
@@ -7401,8 +8027,8 @@ impl Render for Reader {
                         div()
                             .absolute()
                             .bottom(px(24.))
-                            .left(px((viewport_width - 560.).max(24.) / 2.))
-                            .w(px((viewport_width - 48.).min(560.)))
+                            .left(px((reader_width - 560.).max(24.) / 2.))
+                            .w(px((reader_width - 48.).min(560.)))
                             .rounded(self.corner_radius(12.))
                             .shadow_lg()
                             .px_4()
@@ -7471,7 +8097,7 @@ impl Render for Reader {
                 view.child(
                     div()
                         .absolute()
-                        .left_0()
+                        .left(px(toc_width))
                         .top(px(36.))
                         .w(px(viewport_width))
                         .h(px(viewport_height))
@@ -7519,7 +8145,7 @@ impl Render for Reader {
                                 div()
                                     .id("notification-pill")
                                     .occlude()
-                                    .max_w(px((viewport_width - 48.).max(80.)))
+                                    .max_w(px((reader_width - 48.).max(80.)))
                                     .px_4()
                                     .py_2()
                                     .rounded(self.corner_radius(18.))
@@ -7553,6 +8179,7 @@ impl Render for Reader {
                             if phase == DispatchPhase::Capture {
                                 let _ = pinch_reader.update(cx, |this, cx| {
                                     let inside = bounds.contains(&event.position)
+                                        && event.position.x >= px(this.viewport_origin[0])
                                         && event.position.y >= px(this.viewport_origin[1]);
                                     if inside || this.pinch_zoom.is_some() {
                                         this.pinch(event, cx);
@@ -7580,8 +8207,17 @@ impl Render for Reader {
                                             this.menu_wheel(event, window, cx);
                                             return;
                                         }
-                                        let inside_document = event.position.y
-                                            >= bounds.origin.y + px(36.)
+                                        if this.toc_pane_open()
+                                            && event.position.x < px(this.viewport_origin[0])
+                                            && event.position.y >= bounds.origin.y + px(36.)
+                                            && event.position.y < bounds.bottom()
+                                        {
+                                            this.scroll_menu_index(5, event, window, cx);
+                                            return;
+                                        }
+                                        let inside_document = event.position.x
+                                            >= px(this.viewport_origin[0])
+                                            && event.position.y >= bounds.origin.y + px(36.)
                                             && event.position.y < bounds.bottom();
                                         if inside_document
                                             && this.panel.is_none()
@@ -7670,7 +8306,9 @@ impl EntityInputHandler for Reader {
                 self.reset_completion();
             }
             self.input.replace(range, text, false);
-            if self.prompt == Some(Prompt::Filter) {
+            if self.toc_filter_active() {
+                self.toc_index = 0;
+            } else if self.prompt == Some(Prompt::Filter) {
                 self.panel_index = 0;
             }
             if self.prompt == Some(Prompt::Search) {

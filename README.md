@@ -28,10 +28,10 @@ chmod +x omapdf-linux-x86_64
 ./omapdf-linux-x86_64 paper.pdf
 ```
 
-Release AppImages use names such as `Omapdf-0.0.16-x86_64.AppImage`.
+Release AppImages use names such as `Omapdf-0.0.17-x86_64.AppImage`.
 Mark the file executable and launch it; if FUSE is unavailable, run it with
 `--appimage-extract-and-run`. SHA-256 checksum files accompany every download.
-The current version is **0.0.16**.
+The current version is **0.0.17**.
 
 Both forms run on Linux Wayland or X11 desktops and prefer your host GPU drivers.
 The standalone executable requires a working host Vulkan driver. The AppImage
@@ -64,7 +64,7 @@ or Calibre commands to install.
 - Cursor-anchored zoom, fit to width, fit to height and whole-page fit.
 - Tabs or separate windows, recent documents, file chooser, typed paths and drag/drop.
 - Fullscreen reading, dark mode and saved reading positions, zoom and offsets.
-- Collapsible, searchable table of contents and chapter navigation.
+- Collapsible, searchable table of contents (popup dialog or docked left pane) and chapter navigation.
 - Internal links, external web/email links, local/global marks and back/forward history.
 - A text-line reading ruler with keyboard movement across pages and optional
   line-by-line wheel scrolling.

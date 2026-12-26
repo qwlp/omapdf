@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
             .map(|directory| omapdf::config::Config::load(directory).map(|config| config.epub))
             .transpose()?
             .unwrap_or_default();
-        let document = omapdf::document::Document::open_with_options(
+        let document = omapdf::document::Document::open_preview(
             arguments
                 .files
                 .first()

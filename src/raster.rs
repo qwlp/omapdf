@@ -198,8 +198,10 @@ impl Rasterizer {
                         // The worker already has the unlocked, laid-out document open.
                         if !work.replies.is_empty()
                             && !work.document.text_ready(work.key.page)
-                            && let Ok(_access) =
-                                crate::document::native_access(work.document.epub_options)
+                            && let Ok(_access) = crate::document::native_access_for(
+                                work.document.reflowable,
+                                work.document.epub_options,
+                            )
                         {
                             let _ = Document::extract_page(
                                 &active.as_ref().unwrap().1.document,
@@ -275,6 +277,7 @@ impl Rasterizer {
         }
     }
     pub fn release_document(&self, id: &str) {
+        crate::document::release_cached_document(id);
         let (lock, cv) = &*self.queue;
         let mut queue = lock.lock();
         queue.prefetch.retain(|work| work.key.document != id);
@@ -448,16 +451,19 @@ impl Drop for Rasterizer {
 }
 
 struct NativeDocument {
+    reflowable: bool,
     options: crate::document::EpubOptions,
     document: mupdf::Document,
     lists: VecDeque<(usize, mupdf::DisplayList)>,
 }
 impl NativeDocument {
     fn open(document: &Document) -> Result<Self> {
-        let access = crate::document::native_access(document.epub_options)?;
+        let mut access =
+            crate::document::native_access_for(document.reflowable, document.epub_options)?;
         Ok(Self {
+            reflowable: document.reflowable,
             options: document.epub_options,
-            document: document.reopen_native(&access)?,
+            document: document.reopen_native(&mut access)?,
             lists: VecDeque::new(),
         })
     }
@@ -467,7 +473,7 @@ impl NativeDocument {
         width: u32,
         theme: Option<DocumentTheme>,
     ) -> Result<image::RgbaImage> {
-        let _access = crate::document::native_access(self.options)?;
+        let _access = crate::document::native_access_for(self.reflowable, self.options)?;
         if let Some(position) = self.lists.iter().position(|(page, _)| *page == index) {
             let item = self.lists.remove(position).unwrap();
             self.lists.push_front(item);

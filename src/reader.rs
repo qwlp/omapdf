@@ -2825,10 +2825,7 @@ impl Reader {
             let target = if location.document == current.id {
                 current
             } else {
-                Arc::new(Document::open_with_options(
-                    &target_path,
-                    current.epub_options,
-                )?)
+                Arc::new(Document::open_preview(&target_path, current.epub_options)?)
             };
             location.page = location.page.min(target.pages.len() - 1);
             let image = rasterizer.render(target, location.page, 1200, dark)?;

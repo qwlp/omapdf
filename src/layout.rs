@@ -185,6 +185,7 @@ mod tests {
                 height,
                 words: vec![].into(),
                 links: vec![].into(),
+                text_index: Default::default(),
             })
             .collect()
     }
@@ -223,6 +224,7 @@ mod tests {
             height: 800.,
             words: vec![].into(),
             links: vec![].into(),
+            text_index: Default::default(),
         };
         let pages = vec![page; 1000];
         let layout = PageLayout::new(&pages, LayoutMode::Vertical, 0, 600., 0.);

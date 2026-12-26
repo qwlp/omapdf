@@ -102,6 +102,7 @@ mod tests {
                 height: 900.,
                 words: vec![].into(),
                 links: vec![].into(),
+                text_index: Default::default(),
             })
             .collect::<Vec<_>>();
         for mode in LayoutMode::ALL {
